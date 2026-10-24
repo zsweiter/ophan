@@ -23,6 +23,11 @@ listeners {
 
 An HTTP listener with no `protocols` field defaults to `http1`.
 
+The configuration needs at least one listener: without one, `ophan -t` and the startup fail
+(exit code 78), so a container or service never runs without serving any address. A gateway
+without listeners next to others that have them is accepted with a warning, since its routes
+are never served.
+
 ## HTTPS Listener
 
 ```hcl
@@ -70,6 +75,7 @@ listener "public-https" {
     firewall {
         allow = ["10.0.0.0/8"]
         deny  = ["10.0.0.66/32"]
+        iface = "eth0"          # optional: also drop in the driver with XDP (Linux)
     }
 
     # Original client address behind an edge proxy
@@ -114,6 +120,17 @@ knowledge) on plaintext listeners. An HTTP/1 connection is recycled after 10,000
 | `client_auth` | `String`   | No       | `required` (default when `client_ca` is set) or `none`; `optional` behaves as `none` |
 | `client_ca`   | `String`   | No       | Path to the CA bundle for client certs |
 | `ciphers`     | `Array`    | No       | Ignored; the suite follows `versions` |
+
+The certificate, key and `client_ca` are loaded when the configuration is loaded, also by
+`ophan -t`: a file that cannot be read, a malformed PEM or a key that does not belong to the
+certificate rejects the configuration with the listener and file in the message, e.g.
+
+```
+error[COMPILE]: listener 'https': ssl cert '/etc/ophan/certs/cert.pem' and key '/etc/ophan/certs/key.pem' cannot be loaded: public and private key do not match
+```
+
+Run `ophan -t` as the service user (`sudo -u ophan ophan -t -c /etc/ophan/master.conf`) to
+also catch keys that user cannot read.
 
 ## Mutual TLS (mTLS) <span class="status-badge badge-dev">In development</span>
 

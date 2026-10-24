@@ -50,7 +50,7 @@ PACKAGE_ZIP := $(PACKAGE_FILE).zip
 PACKAGE_DIR := $(DIST_DIR)/$(PACKAGE_FILE)
 
 .PHONY: \
-	all build clean run \
+	all build build-xdp clean run \
 	fmt lint check test fix \
 	ci \
 	package \
@@ -67,6 +67,9 @@ build:
 
 build-debug:
 	$(CARGO) build
+
+build-xdp:
+	$(CARGO) build --release --features xdp
 
 run:
 	$(CARGO) run

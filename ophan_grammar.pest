@@ -79,9 +79,10 @@ listener_protocols = { "protocols" ~ "=" ~ array }
 listener_permissions = { "permissions" ~ "=" ~ string }
 
 firewall_block = { "firewall" ~ "{" ~ firewall_entry* ~ "}" }
-firewall_entry = _{ firewall_allow | firewall_deny }
+firewall_entry = _{ firewall_allow | firewall_deny | firewall_iface }
 firewall_allow = { "allow" ~ "=" ~ array }
 firewall_deny  = { "deny" ~ "=" ~ array }
+firewall_iface = { "iface" ~ "=" ~ (array | string) }
 
 trusted_proxies_block = { "trusted_proxies" ~ "{" ~ trusted_proxies_entry* ~ "}" }
 trusted_proxies_entry = _{ trusted_allowed_ips | real_ip_header | trusted_on_untrusted }
@@ -119,7 +120,16 @@ tp_policy            = { "policy" ~ "=" ~ string }
 // ========== UPSTREAMS ==========
 upstreams_block = { "upstreams" ~ "{" ~ upstream_def* ~ "}" }
 upstream_def = { "upstream" ~ string ~ "{" ~ upstream_body* ~ "}" }
-upstream_body = _{ servers_assignment | load_balance_assignment | health_check_assignment }
+upstream_body = _{ servers_assignment | load_balance_assignment | health_check_assignment | upstream_tls_block }
+
+upstream_tls_block = { "tls" ~ "{" ~ upstream_tls_entry* ~ "}" }
+upstream_tls_entry = _{ upstream_tls_sni | upstream_tls_verify | upstream_tls_ca | upstream_tls_cert | upstream_tls_key | upstream_tls_versions }
+upstream_tls_sni = { "sni" ~ "=" ~ string }
+upstream_tls_verify = { "verify" ~ "=" ~ boolean }
+upstream_tls_ca = { "ca" ~ "=" ~ string }
+upstream_tls_cert = { "cert" ~ "=" ~ string }
+upstream_tls_key = { "key" ~ "=" ~ string }
+upstream_tls_versions = { "versions" ~ "=" ~ array }
 
 servers_assignment = { ("static_servers" | "servers") ~ "=" ~ servers_value }
 servers_value = { array | inline_object | string }

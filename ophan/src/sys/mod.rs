@@ -1,6 +1,7 @@
 pub mod error;
 pub mod pid;
 pub mod upgrade;
+pub mod xdp;
 
 #[cfg(unix)]
 pub mod release;

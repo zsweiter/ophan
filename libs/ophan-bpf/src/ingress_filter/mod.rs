@@ -42,7 +42,7 @@ pub fn classify_packet(ctx: &XdpContext) -> Result<u32, ErrorKind> {
                 return Err(ErrorKind::InvalidIpv4Header);
             }
 
-            let source = u32::from_be_bytes(unsafe { (*ipv4hdr).src_addr });
+            let source = u32::from_ne_bytes(unsafe { (*ipv4hdr).src_addr });
             let proto = unsafe { (*ipv4hdr).proto };
             let l4_off = offset + ihl;
 
@@ -56,7 +56,7 @@ pub fn classify_packet(ctx: &XdpContext) -> Result<u32, ErrorKind> {
             if let Some(dst_port_be) = packet::parse_l4_dst_port(&ctx, proto, l4_off) {
                 match policies::evaluate_ingress_v4(source, dst_port_be) {
                     xdp_action::XDP_DROP => {
-                        debug!(ctx, "DROP IPv4 port: {}", dst_port_be);
+                        debug!(ctx, "DROP IPv4 port: {}", u16::from_be(dst_port_be));
                         return Ok(xdp_action::XDP_DROP);
                     },
                     _ => return Ok(xdp_action::XDP_PASS),
@@ -80,7 +80,7 @@ pub fn classify_packet(ctx: &XdpContext) -> Result<u32, ErrorKind> {
             if let Some(dst_port_be) = packet::parse_l4_dst_port(&ctx, proto, l4_off) {
                 match policies::evaluate_ingress_v6(&source, dst_port_be) {
                     xdp_action::XDP_DROP => {
-                        debug!(ctx, "DROP IPv6 port: {}", dst_port_be);
+                        debug!(ctx, "DROP IPv6 port: {}", u16::from_be(dst_port_be));
                         return Ok(xdp_action::XDP_DROP);
                     },
                     _ => return Ok(xdp_action::XDP_PASS),

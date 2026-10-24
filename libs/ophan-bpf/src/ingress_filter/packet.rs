@@ -106,11 +106,11 @@ pub fn parse_l4_dst_port(ctx: &XdpContext, proto: u8, l4_off: usize) -> Option<u
     match proto {
         IPROTO_TCP => {
             let tcphdr: *const TcpHdr = unsafe { ptr_at_offset(ctx, l4_off).ok()? };
-            Some(u16::from_be_bytes(unsafe { (*tcphdr).dest }))
+            Some(u16::from_ne_bytes(unsafe { (*tcphdr).dest }))
         },
         IPROTO_UDP => {
             let udphdr: *const UdpHdr = unsafe { ptr_at_offset(ctx, l4_off).ok()? };
-            Some(u16::from_be_bytes(unsafe { (*udphdr).dst }))
+            Some(u16::from_ne_bytes(unsafe { (*udphdr).dst }))
         },
         _ => None,
     }

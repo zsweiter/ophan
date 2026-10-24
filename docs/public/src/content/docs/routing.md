@@ -63,6 +63,36 @@ path "/api/*" {
 }
 ```
 
+## Client Protocols
+
+`protocols` restricts the protocols a client may use on the route. Without it the route
+accepts every protocol.
+
+```hcl
+path "/ws" {
+    protocols = ["websocket"]
+    backend   = upstream("realtime")
+}
+
+path "/grpc.health.v1.Health/*" {
+    protocols = ["grpc"]
+    backend   = upstream("grpc")
+}
+```
+
+| Value       | A request matches when                                   |
+| ----------- | -------------------------------------------------------- |
+| `http1`     | It is HTTP/1.x and not a WebSocket upgrade or gRPC call  |
+| `http2`     | It is HTTP/2 and not a gRPC call                         |
+| `websocket` | It carries `Upgrade: websocket`                          |
+| `grpc`      | Its `Content-Type` is `application/grpc` (or `+proto`, …) |
+
+A request with another protocol gets `415` on a route that only accepts `grpc`, and `426` on
+any other route. The protocol used towards the backend is set on the upstream servers
+(`{ address = "…", protocol = "websocket" }`); the configuration warns when a route accepts
+`websocket` or `grpc` and no server of its upstream speaks it. The listener must accept the
+protocol too (`http2` for gRPC).
+
 ## Backend Targets
 
 A route must define exactly one backend target.

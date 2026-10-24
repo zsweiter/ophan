@@ -20,6 +20,7 @@ Ophan filters traffic at **Layer 4** (before TLS termination and HTTP parsing) t
 
 ### XDP / eBPF
 
+Enabled per listener with `firewall { iface = ... }` (see [XDP acceleration](#xdp-acceleration-iface)).
 The preferred model executes directly inside the network driver:
 
 - Zero socket allocation
@@ -31,7 +32,9 @@ Typical structures: `BPF_MAP_TYPE_HASH`, `BPF_MAP_TYPE_LPM_TRIE`, LRU hash maps,
 
 ### Software Mode
 
-When XDP cannot be attached, traffic is accepted through the traditional kernel stack before inspection. Packet memory is handled via preallocated pools and ring buffers to reduce allocation overhead.
+The listener `firewall` always runs in user space, after the connection is accepted and
+before the TLS handshake. It is the only filter when `iface` is not set or XDP cannot be
+attached, and it stays active behind XDP.
 
 ---
 
@@ -107,6 +110,78 @@ Evaluated against the socket address, never against a header:
 2. if `allow` is not empty, only its networks get in;
 3. everyone else gets in.
 
+### XDP acceleration (`iface`)
+
+`iface` loads the `firewall` rules into an XDP program on the given network interfaces, so
+rejected clients are dropped in the driver before the kernel allocates a socket for them:
+
+```hcl
+listener "public" {
+    address = "0.0.0.0:443"
+
+    firewall {
+        allow = ["10.0.0.0/8"]
+        deny  = ["10.0.0.66/32"]
+        iface = "eth0"                 # or ["eth0", "eth1"]
+    }
+}
+```
+
+- `iface` names a network interface (`ip link` lists them), not an address: the listener still
+  binds `address`. Use the interface the clients arrive on; `lo` only sees local traffic.
+- It only applies to TCP listeners. A Unix socket has no network interface.
+- It needs `allow` or `deny`; without rules nothing is attached.
+- The program matches packets by **destination port**, on every address of the interface.
+  Every TCP listener on that port must have the same `firewall` (`allow`, `deny` and `iface`),
+  otherwise the configuration is rejected. TCP and UDP packets to the port are both filtered.
+- Rules follow hot reloads. During a zero-downtime upgrade the old process detaches its
+  program and the new one attaches its own; the software firewall covers the moment between.
+
+#### Fallback to software
+
+XDP is an accelerator, never the only check. When it cannot be attached, Ophan logs a warning
+and the listener keeps the software firewall:
+
+| Situation                                         | When                         | Warning                                                                      |
+| ------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------- |
+| Not Linux (macOS, Windows)                        | Config load and `ophan -t`   | `firewall.iface needs Linux (XDP), the firewall runs in software`            |
+| Binary built without XDP                          | Config load and `ophan -t`   | ``firewall.iface needs a build with XDP support (feature `xdp`)``            |
+| Missing privileges, unknown interface, old kernel | Startup and reload           | `XDP firewall not attached to <iface>: <cause>; the listener firewall keeps running in software` |
+
+The program is attached in the network driver (`native`) when the driver supports XDP, and
+in the kernel network stack (`generic`) otherwise.
+
+#### Requirements
+
+- Linux; kernel 5.9 or newer is recommended.
+- A binary built with XDP: `cargo build --release --features xdp`, which needs the nightly
+  toolchain with `rust-src` and [`bpf-linker`](https://github.com/aya-rs/bpf-linker) to compile
+  the eBPF program.
+- `CAP_BPF` and `CAP_NET_ADMIN` (`CAP_SYS_ADMIN` on kernels before 5.8). Under systemd, add them
+  with a drop-in, keeping the ones the unit already grants:
+
+```bash
+sudo systemctl edit ophan
+```
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
+```
+
+- In Docker: `--network host --cap-add BPF --cap-add NET_ADMIN`. On a bridge network the
+  program only sees the container's own interface.
+
+Check that it is attached with `ip link show dev eth0` (`xdp` or `xdpgeneric` in the output)
+or `sudo bpftool net`.
+
+#### Rule precedence
+
+In the kernel the most specific network wins, so a `deny` inside an `allow` is dropped. When an
+`allow` is inside a broader `deny`, XDP lets the packet through and the software firewall
+rejects the connection, because `deny` always wins there.
+
 ### `trusted_proxies`
 
 `real_ip_header` is read **only** from peers in `allowed_ips`. Multi-hop headers
@@ -147,6 +222,8 @@ These configurations are rejected when the configuration is loaded:
 - `on_untrusted = "reject"` without `allowed_ips` (every connection would be rejected);
 - `0.0.0.0/0` or `::/0` in `allowed_ips` (anyone could forge the client address);
 - a Unix socket listener without `real_ip_header`, or with `firewall` or `allowed_ips`;
+- an `iface` that is not a valid interface name, or two TCP listeners on the same port with a
+  different `firewall` when one of them sets `iface`;
 - `permissions` on a TCP listener;
 - two listeners with the same `address`.
 
@@ -154,6 +231,7 @@ These configurations are rejected when the configuration is loaded:
 
 | Listener     | `firewall` and `on_untrusted = "reject"`                           |
 | ------------ | ------------------------------------------------------------------ |
+| With `iface` | `firewall` also in the driver (XDP), before the TCP handshake      |
 | TCP with TLS | After accept, before the TLS handshake (the connection is dropped) |
 | Plain TCP    | When each request arrives (`403`)                                  |
 | Unix socket  | Not applicable; use `permissions`                                  |

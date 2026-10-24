@@ -297,6 +297,13 @@ fn parse_raw_firewall(pair: pest::iterators::Pair<Rule>) -> Result<RawFirewall, 
         match entry.as_rule() {
             Rule::firewall_allow => firewall.allow = extract_raw_array(entry.into_inner().next().unwrap()),
             Rule::firewall_deny => firewall.deny = extract_raw_array(entry.into_inner().next().unwrap()),
+            Rule::firewall_iface => {
+                let value = entry.into_inner().next().unwrap();
+                firewall.ifaces = match value.as_rule() {
+                    Rule::string => vec![extract_str(value)],
+                    _ => extract_raw_array(value),
+                };
+            },
             _ => return Err(entry.error(format!("unexpected field '{}' in firewall", entry.as_str()))),
         }
     }
@@ -364,6 +371,26 @@ fn parse_raw_net_policy(pair: pest::iterators::Pair<Rule>) -> Result<RawNetworkP
 // UPSTREAMS
 // ============================================================================
 
+fn parse_raw_upstream_tls(pair: pest::iterators::Pair<Rule>) -> RawUpstreamTls {
+    let mut tls = RawUpstreamTls::default();
+
+    for entry in pair.into_inner() {
+        let rule = entry.as_rule();
+        let value = entry.into_inner().next().unwrap();
+        match rule {
+            Rule::upstream_tls_sni => tls.sni = Some(extract_str(value)),
+            Rule::upstream_tls_verify => tls.verify = Some(value.as_str() == "true"),
+            Rule::upstream_tls_ca => tls.ca = Some(extract_str(value)),
+            Rule::upstream_tls_cert => tls.cert = Some(extract_str(value)),
+            Rule::upstream_tls_key => tls.key = Some(extract_str(value)),
+            Rule::upstream_tls_versions => tls.versions = extract_raw_array(value),
+            _ => {},
+        }
+    }
+
+    tls
+}
+
 fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstream>, ConfigError> {
     let mut upstreams = Vec::new();
     for def in pair.into_inner() {
@@ -374,6 +401,7 @@ fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstr
             let mut servers = vec![];
             let mut load_balance = None;
             let mut health_check = None;
+            let mut tls = None;
 
             for body in inner {
                 match body.as_rule() {
@@ -388,6 +416,7 @@ fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstr
                         let obj = body.into_inner().next().unwrap();
                         health_check = Some(parse_raw_health_check(obj)?);
                     },
+                    Rule::upstream_tls_block => tls = Some(parse_raw_upstream_tls(body)),
                     Rule::EOI => {},
                     _ => return Err(body.error(format!("unexpected field '{}' in upstream '{}'", body.as_str(), name))),
                 }
@@ -398,7 +427,7 @@ fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstr
                 static_servers: servers,
                 balance_strategy: load_balance,
                 health_check,
-                security: None,
+                tls,
                 circuit_breaker: None,
                 discovery: None,
                 registry: None,

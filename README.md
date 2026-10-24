@@ -215,19 +215,21 @@ docker run -d --name ophan \
 ```
 
 **2. Host network** — no port publishing, the container shares the host's NICs.
-**Required for XDP/eBPF filtering** (image built with `ENABLE_XDP=1`): XDP attaches
-directly to a host network interface, which is meaningless behind bridge NAT.
+**Required for XDP/eBPF filtering** (`firewall { iface = "eth0" }`, image built with
+`--features xdp`): XDP attaches to a host network interface, which is meaningless behind
+bridge NAT.
 Also convenient when the gateway should own host ports 80/443 directly:
 
 ```bash
 docker run -d --name ophan \
   --network host \
-  --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON \
+  --cap-add NET_ADMIN --cap-add BPF \
   -v ./config:/etc/ophan \
   ghcr.io/zsweiter/ophan:latest
 ```
 
-> The default CI image is built **without** XDP (`ENABLE_XDP` is unset). Treat
+> The published image is built **without** XDP: `iface` logs a warning and the firewall runs
+> in software (see [Network Filtering](docs/public/src/content/docs/network-filtering.md)). Treat
 > `--network host` + capabilities as the "no isolation" mode; without XDP it is
 > simply a shortcut for binding ports 80/443 on the host without `-p`.
 >

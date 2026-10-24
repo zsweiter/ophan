@@ -23,7 +23,7 @@ use ophan_sec::l7::CompiledWafRules;
 use ophan_sec::l7::WafConfig;
 use ophan_sec::l7::WafMode;
 // use ophan_sec::config::{WafAction, WafCondition, WafConfig, WafMode, WafPhase, WafRule};
-use ophan_sec::l4::ListenerFirewall;
+use ophan_sec::l4::{ListenerFirewall, XdpPortRules};
 use ophan_sec::{OnUntrusted, TrustedProxies};
 use ophan_static::FsFlags;
 
@@ -87,6 +87,14 @@ pub fn compile(raw: &RawConfig) -> CResult<OphanConfig> {
             gateways.insert(ImmerStr::from(*name), compiled_gateway);
         }
     }
+
+    if listeners.is_empty() {
+        errors.push(CompileError::new(
+            "no listener is configured: add a `listener` to a gateway so ophan has an address to serve on".to_string(),
+        ));
+    }
+
+    check_xdp_ports(&listeners, &mut errors);
 
     let (warnings, errors): (Vec<_>, Vec<_>) = errors.into_iter().partition(|e| e.warning);
 
@@ -219,6 +227,12 @@ fn compile_gateway(raw: &RawGateway, errors: &mut Vec<CompileError>) -> Option<G
     let listeners: Vec<Arc<ListenerConfig>> = raw.listeners.iter().filter_map(|rl| compile_listener(rl, errors)).collect();
     let listeners = listeners.into_boxed_slice();
 
+    if raw.listeners.is_empty() {
+        errors.push(CompileError::warning(format!(
+            "gateway '{name}' has no listener, its routes are never served"
+        )));
+    }
+
     validate_listeners(&listeners, errors);
 
     let scope = GatewayScope {
@@ -310,6 +324,39 @@ fn build_limiter_map(raw: &RawGateway, errors: &mut Vec<CompileError>) -> HashMa
 // LISTENER
 // ============================================================================
 
+/// Loads the certificate, key and client CA the way the TLS acceptor does at startup, so a
+/// file that cannot be read, a malformed PEM or a key that does not match the certificate is
+/// reported here instead of aborting the server. Returns the fingerprint of the files.
+fn check_tls_files(name: &str, cert: &str, key: &str, client_ca: Option<(&str, &[u8])>, errors: &mut Vec<CompileError>) -> u64 {
+    let read = |kind: &str, path: &str, errors: &mut Vec<CompileError>| match std::fs::read(path) {
+        Ok(pem) => Some(pem),
+        Err(e) => {
+            errors.push(CompileError::new(format!("listener '{name}': ssl {kind} '{path}': {e}")));
+            None
+        },
+    };
+
+    let (Some(cert_pem), Some(key_pem)) = (read("cert", cert, errors), read("key", key, errors)) else {
+        return 0;
+    };
+
+    let mut builder = pingora::tls::ConfigBuilder::new();
+
+    if let Err(e) = builder.load_pem(&cert_pem, &key_pem) {
+        errors.push(CompileError::new(format!(
+            "listener '{name}': ssl cert '{cert}' and key '{key}' cannot be loaded: {e}"
+        )));
+    }
+
+    if let Some((path, pem)) = client_ca
+        && let Err(e) = builder.trust_pem(pem)
+    {
+        errors.push(CompileError::new(format!("listener '{name}': ssl client_ca '{path}': {e}")));
+    }
+
+    tls_fingerprint(&cert_pem, &key_pem, client_ca.map(|(_, pem)| pem))
+}
+
 fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option<Arc<ListenerConfig>> {
     let name = raw.name.to_string();
 
@@ -331,19 +378,6 @@ fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option
 
     let security = match &raw.tls {
         Some(ssl) => {
-            if !Path::new(ssl.cert).exists() {
-                errors.push(CompileError::new(format!(
-                    "listener '{}': ssl cert '{}' not found",
-                    name, ssl.cert
-                )));
-            }
-            if !Path::new(ssl.key).exists() {
-                errors.push(CompileError::new(format!(
-                    "listener '{}': ssl key '{}' not found",
-                    name, ssl.key
-                )));
-            }
-
             let min_version = if ssl.versions.is_empty() {
                 TlsVersion::default()
             } else {
@@ -367,6 +401,8 @@ fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option
                     },
                 },
             };
+
+            let fingerprint = check_tls_files(&name, ssl.cert, ssl.key, ssl.client_ca.zip(client_ca.as_deref()), errors);
 
             let client_auth_required = match ssl.client_auth {
                 None => client_ca.is_some(),
@@ -409,7 +445,9 @@ fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option
                     cert: ssl.cert.to_string(),
                     key: ssl.key.to_string(),
                     client_ca,
+                    client_ca_path: ssl.client_ca.map(str::to_string),
                     client_auth_required,
+                    fingerprint,
                 },
                 alpn_protocols: http2.then_some(ALPN::H2H1),
                 min_version,
@@ -442,8 +480,9 @@ fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option
         listener.connection.keepalive_timeout = timeouts.keepalive;
     }
 
-    let (firewall, trusted_proxies) = compile_listener_access(raw, &listener.address, errors);
+    let (firewall, xdp, trusted_proxies) = compile_listener_access(raw, &listener.address, errors);
     listener.firewall = firewall;
+    listener.xdp = xdp;
     listener.trusted_proxies = trusted_proxies;
     listener.permissions = compile_permissions(raw.name, raw.permissions, &listener.address, errors);
 
@@ -480,15 +519,104 @@ fn compile_upstream(index: usize, raw: &RawUpstream, errors: &mut Vec<CompileErr
         None => None,
     };
 
+    let tls = raw.tls.as_ref().and_then(|tls| compile_upstream_tls(&name, tls, &servers, errors));
+
     Some(Arc::new(UpstreamConfig {
         id: UpstreamId(index),
         name,
         servers: servers.into_boxed_slice(),
-        tls: None, // !TODO: implement TLS config for upstreams
+        tls,
         balance_strategy,
         health_check,
         circuit_breaker: None,
         discovery: None,
+    }))
+}
+
+fn compile_upstream_tls(
+    name: &str,
+    raw: &RawUpstreamTls,
+    servers: &[UpstreamServer],
+    errors: &mut Vec<CompileError>,
+) -> Option<Arc<UpstreamTlsConfig>> {
+    let errors_before = errors.iter().filter(|e| !e.warning).count();
+
+    let min_version = if raw.versions.is_empty() {
+        TlsVersion::default()
+    } else {
+        match TlsVersion::try_from(raw.versions.as_slice()) {
+            Ok(version) => version,
+            Err(e) => {
+                errors.push(CompileError::new(format!("upstream '{name}': tls versions: {e}")));
+                TlsVersion::default()
+            },
+        }
+    };
+
+    let verify = raw.verify.unwrap_or(true);
+    if !verify {
+        errors.push(CompileError::warning(format!(
+            "upstream '{name}': tls.verify = false, the certificates of its servers are not verified"
+        )));
+    } else if raw.sni.is_none() {
+        for server in servers.iter().filter(|s| !matches!(s.address, UpstreamAddress::Host(_))) {
+            errors.push(CompileError::new(format!(
+                "upstream '{name}': server '{}' has no host name to verify, set tls.sni to the name in its certificate",
+                server.address
+            )));
+        }
+    }
+
+    let mut read = |kind: &str, path: &str| match std::fs::read(path) {
+        Ok(pem) => Some(pem),
+        Err(e) => {
+            errors.push(CompileError::new(format!("upstream '{name}': tls {kind} '{path}': {e}")));
+            None
+        },
+    };
+
+    let ca = raw.ca.and_then(|path| read("ca", path));
+    let cert_key = match (raw.cert, raw.key) {
+        (Some(cert), Some(key)) => read("cert", cert).zip(read("key", key)),
+        (None, None) => None,
+        _ => {
+            errors.push(CompileError::new(format!(
+                "upstream '{name}': tls.cert and tls.key go together (client certificate for mTLS)"
+            )));
+            None
+        },
+    };
+
+    let mut builder = pingora::tls::ConfigBuilder::new();
+    if let (Some(path), Some(pem)) = (raw.ca, &ca)
+        && let Err(e) = builder.trust_pem(pem)
+    {
+        errors.push(CompileError::new(format!("upstream '{name}': tls ca '{path}': {e}")));
+    }
+    if let (Some(cert), Some(key), Some((cert_pem, key_pem))) = (raw.cert, raw.key, &cert_key)
+        && let Err(e) = builder.load_pem(cert_pem, key_pem)
+    {
+        errors.push(CompileError::new(format!(
+            "upstream '{name}': tls cert '{cert}' and key '{key}' cannot be loaded: {e}"
+        )));
+    }
+
+    if errors.iter().filter(|e| !e.warning).count() > errors_before {
+        return None;
+    }
+
+    let files: Box<[String]> = [raw.ca, raw.cert, raw.key].into_iter().flatten().map(str::to_string).collect();
+    let fingerprint =
+        contents_fingerprint(ca.iter().chain(cert_key.iter().flat_map(|(cert, key)| [cert, key])).map(Vec::as_slice));
+
+    Some(Arc::new(UpstreamTlsConfig {
+        sni: raw.sni.map(str::to_string),
+        verify,
+        ca: ca.map(|pem| Arc::new(pingora::protocols::tls::CaType::new(pem))),
+        client_cert_key: cert_key.map(|(cert, key)| Arc::new(pingora::utils::tls::CertKey::new(cert, key))),
+        min_version,
+        files,
+        fingerprint,
     }))
 }
 
@@ -606,6 +734,27 @@ fn route_methods(route: &RawPathRoute) -> HttpMethodSet {
     }
 }
 
+/// Warns when the route accepts a protocol its upstream servers are not configured to carry.
+fn check_upstream_protocols(path: &str, protocols: RouteProtocols, upstream: &UpstreamConfig, errors: &mut Vec<CompileError>) {
+    if protocols.is_any() {
+        return;
+    }
+
+    let servers = &upstream.servers;
+    if protocols.accepts(RequestProtocol::WebSocket) && !servers.iter().any(|s| s.protocol.allow_websocket_upgrade()) {
+        errors.push(CompileError::warning(format!(
+            "route '{path}': accepts websocket but no server of upstream '{}' uses protocol \"websocket\", upgrades will fail",
+            upstream.name
+        )));
+    }
+    if protocols.accepts(RequestProtocol::Grpc) && !servers.iter().any(|s| s.protocol.is_http2()) {
+        errors.push(CompileError::warning(format!(
+            "route '{path}': accepts grpc but no server of upstream '{}' uses protocol \"grpc\" or \"http2\"",
+            upstream.name
+        )));
+    }
+}
+
 fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<CompileError>) -> Option<Arc<RoutesConfig>> {
     let path = route.path.to_string();
     let hosts: Vec<String> = route.hosts.iter().map(|s| s.to_string()).collect();
@@ -620,11 +769,9 @@ fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<Co
         }
     }
 
-    if !protocols.is_empty() {
-        errors.push(CompileError::warning(format!(
-            "route '{}': protocols is ignored, the upstream server protocol decides",
-            path
-        )));
+    let protocols = RouteProtocols::new(&protocols);
+    if let BackendTarget::Upstream(upstream) = &backend {
+        check_upstream_protocols(&path, protocols, upstream, errors);
     }
 
     let mut auth: Option<Arc<AuthConfig>> = None;
@@ -697,7 +844,7 @@ fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<Co
         path,
         hosts: hosts.into_boxed_slice(),
         methods,
-        protocols: protocols.into_boxed_slice(),
+        protocols,
         backend,
         auth,
         waf,
@@ -1372,7 +1519,11 @@ fn merge_limiter_override(cfg: &mut LimiterConfig, overrides: &RawLimiterConfig)
 // LISTENER ACCESS (firewall + trusted proxies)
 // ============================================================================
 
-type ListenerAccess = (Option<Arc<ListenerFirewall>>, Option<Arc<TrustedProxies>>);
+type ListenerAccess = (
+    Option<Arc<ListenerFirewall>>,
+    Option<Arc<ListenerXdp>>,
+    Option<Arc<TrustedProxies>>,
+);
 
 fn compile_listener_access(raw: &RawListener, address: &ListenerAddress, errors: &mut Vec<CompileError>) -> ListenerAccess {
     let name = raw.name;
@@ -1382,7 +1533,7 @@ fn compile_listener_access(raw: &RawListener, address: &ListenerAddress, errors:
         errors.push(CompileError::new(format!(
             "listener '{name}': network_policy cannot be combined with firewall or trusted_proxies"
         )));
-        return (None, None);
+        return (None, None, None);
     }
 
     let (firewall, trusted) = match legacy {
@@ -1397,6 +1548,7 @@ fn compile_listener_access(raw: &RawListener, address: &ListenerAddress, errors:
 
     let is_unix = !matches!(address, ListenerAddress::Tcp(_));
 
+    let mut xdp = None;
     let firewall = firewall.and_then(|fw| {
         if is_unix {
             errors.push(CompileError::new(format!(
@@ -1407,6 +1559,10 @@ fn compile_listener_access(raw: &RawListener, address: &ListenerAddress, errors:
 
         let allow = parse_ip_ranges(name, "firewall.allow", &fw.allow, errors);
         let deny = parse_ip_ranges(name, "firewall.deny", &fw.deny, errors);
+
+        if let ListenerAddress::Tcp(addr) = address {
+            xdp = compile_listener_xdp(name, &fw.ifaces, addr.port(), &allow, &deny, errors);
+        }
 
         Some(Arc::new(ListenerFirewall::new(&allow, &deny)))
     });
@@ -1422,7 +1578,87 @@ fn compile_listener_access(raw: &RawListener, address: &ListenerAddress, errors:
         None => None,
     };
 
-    (firewall, trusted)
+    (firewall, xdp, trusted)
+}
+
+/// Longest interface name the kernel accepts (`IFNAMSIZ` minus the terminating nul).
+const MAX_IFACE_LEN: usize = 15;
+
+fn compile_listener_xdp(
+    name: &str,
+    ifaces: &[&str],
+    port: u16,
+    allow: &[IpNet],
+    deny: &[IpNet],
+    errors: &mut Vec<CompileError>,
+) -> Option<Arc<ListenerXdp>> {
+    if ifaces.is_empty() {
+        return None;
+    }
+
+    let mut names: Vec<ImmerStr> = Vec::with_capacity(ifaces.len());
+    for iface in ifaces {
+        let valid = !iface.is_empty()
+            && iface.len() <= MAX_IFACE_LEN
+            && !iface.bytes().any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace());
+
+        if !valid {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': firewall.iface '{iface}' is not a valid network interface name"
+            )));
+        } else if !names.iter().any(|n| n.as_str() == *iface) {
+            names.push((*iface).into());
+        }
+    }
+
+    if allow.is_empty() && deny.is_empty() {
+        errors.push(CompileError::warning(format!(
+            "listener '{name}': firewall.iface has no allow or deny rules to enforce, XDP is not attached"
+        )));
+        return None;
+    }
+
+    if !cfg!(target_os = "linux") {
+        errors.push(CompileError::warning(format!(
+            "listener '{name}': firewall.iface needs Linux (XDP), the firewall runs in software"
+        )));
+    } else if !cfg!(feature = "xdp") {
+        errors.push(CompileError::warning(format!(
+            "listener '{name}': firewall.iface needs a build with XDP support (feature `xdp`), the firewall runs in software"
+        )));
+    }
+
+    (!names.is_empty()).then(|| {
+        Arc::new(ListenerXdp {
+            ifaces: names.into_boxed_slice(),
+            rules: XdpPortRules { port, allow: allow.into(), deny: deny.into() },
+        })
+    })
+}
+
+/// The XDP program matches connections by destination port only, so every TCP listener
+/// on a port enforced with XDP must carry the same firewall.
+fn check_xdp_ports(listeners: &[Arc<ListenerConfig>], errors: &mut Vec<CompileError>) {
+    for (i, listener) in listeners.iter().enumerate() {
+        let ListenerAddress::Tcp(addr) = listener.address else {
+            continue;
+        };
+
+        for other in &listeners[i + 1..] {
+            let ListenerAddress::Tcp(other_addr) = other.address else {
+                continue;
+            };
+
+            if addr.port() == other_addr.port() && (listener.xdp.is_some() || other.xdp.is_some()) && listener.xdp != other.xdp {
+                errors.push(CompileError::new(format!(
+                    "listeners '{}' and '{}' share port {}: XDP filters by port, give both the same firewall (allow, deny and iface)",
+                    listener.name,
+                    other.name,
+                    addr.port()
+                )));
+            }
+        }
+    }
 }
 
 fn compile_trusted_proxies(
@@ -1492,6 +1728,7 @@ fn legacy_listener_access<'a>(policy: &RawNetworkPolicy<'a>) -> (Option<RawFirew
     let firewall = (!policy.allowed_ip_ranges.is_empty() || !policy.blocked_ip_ranges.is_empty()).then(|| RawFirewall {
         allow: policy.allowed_ip_ranges.clone(),
         deny: policy.blocked_ip_ranges.clone(),
+        ifaces: Vec::new(),
     });
 
     let trusted = policy.proxy_allowed_ips.as_ref().map(|proxies| RawTrustedProxies {
@@ -2008,6 +2245,256 @@ mod tests {
     fn permissions_only_apply_to_unix_sockets() {
         let (_, errors) = listener_from(r#"listener "l" { address = "0.0.0.0:8080" permissions = "0660" }"#);
         assert!(fatal(&errors).iter().any(|e| e.contains("only apply to unix sockets")));
+    }
+
+    #[test]
+    fn route_protocols_are_compiled_without_the_ignored_warning() {
+        let (gateway, errors) = gateway_from(r#"path "/feed" { protocols = ["http1", "http2"] backend = upstream("api") }"#);
+        assert!(errors.is_empty(), "{errors:?}");
+        let feed = route(gateway.as_ref().unwrap(), "/feed");
+        assert!(feed.protocols.accepts(RequestProtocol::Http2));
+        assert!(!feed.protocols.accepts(RequestProtocol::WebSocket));
+    }
+
+    #[test]
+    fn route_websocket_warns_when_the_upstream_cannot_upgrade() {
+        let (_, errors) = gateway_from(r#"path "/ws" { protocols = ["websocket"] backend = upstream("api") }"#);
+        assert!(
+            errors.iter().any(|e| e.warning && e.message.contains("upgrades will fail")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn firewall_iface_accepts_a_string_or_an_array() {
+        let (listener, _) =
+            listener_from(r#"listener "l" { address = "0.0.0.0:443" firewall { allow = ["10.0.0.0/8"] iface = "eth0" } }"#);
+        let xdp = listener.unwrap().xdp.clone().unwrap();
+        assert_eq!(xdp.ifaces.len(), 1);
+        assert_eq!(xdp.rules.port, 443);
+
+        let (listener, _) = listener_from(
+            r#"listener "l" { address = "0.0.0.0:443" firewall { deny = ["203.0.113.0/24"] iface = ["eth0", "eth1", "eth0"] } }"#,
+        );
+        let xdp = listener.unwrap().xdp.clone().unwrap();
+        assert_eq!(xdp.ifaces.iter().map(|i| i.as_str()).collect::<Vec<_>>(), ["eth0", "eth1"]);
+    }
+
+    #[test]
+    fn firewall_iface_rejects_invalid_names() {
+        let (_, errors) = listener_from(
+            r#"listener "l" { address = "0.0.0.0:443" firewall { allow = ["10.0.0.0/8"] iface = ["", "a/b", "averyveryverylongname"] } }"#,
+        );
+        assert_eq!(
+            fatal(&errors).iter().filter(|e| e.contains("not a valid network interface name")).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn firewall_iface_without_rules_is_not_attached() {
+        let (listener, errors) = listener_from(r#"listener "l" { address = "0.0.0.0:443" firewall { iface = "eth0" } }"#);
+        assert!(listener.unwrap().xdp.is_none());
+        assert!(errors.iter().any(|e| e.warning && e.message.contains("no allow or deny rules")));
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "xdp")))]
+    #[test]
+    fn firewall_iface_warns_without_xdp_support() {
+        let (listener, errors) =
+            listener_from(r#"listener "l" { address = "0.0.0.0:443" firewall { allow = ["10.0.0.0/8"] iface = "eth0" } }"#);
+        assert!(listener.unwrap().xdp.is_some());
+        assert!(
+            errors.iter().any(|e| e.warning && e.message.contains("feature `xdp`")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn xdp_listeners_sharing_a_port_need_the_same_firewall() {
+        let (a, _) =
+            listener_from(r#"listener "a" { address = "10.0.0.1:443" firewall { allow = ["10.0.0.0/8"] iface = "eth0" } }"#);
+        let (b, _) = listener_from(r#"listener "b" { address = "10.0.0.2:443" }"#);
+        let (c, _) =
+            listener_from(r#"listener "c" { address = "10.0.0.3:443" firewall { allow = ["10.0.0.0/8"] iface = "eth0" } }"#);
+
+        let mut errors = Vec::new();
+        check_xdp_ports(&[a.clone().unwrap(), b.unwrap()], &mut errors);
+        assert!(fatal(&errors).iter().any(|e| e.contains("share port 443")));
+
+        let mut errors = Vec::new();
+        check_xdp_ports(&[a.unwrap(), c.unwrap()], &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn compile_gateways(gateways: &[&str]) -> CResult<OphanConfig> {
+        let master = parse_raw_master(r#"master "m" { includes = "gateways/*.conf" }"#).unwrap();
+        let gateways = gateways
+            .iter()
+            .map(|src| {
+                let gateway = crate::config::dsl::parser::parse_raw_gateway(src).expect("valid syntax");
+                (gateway.name, gateway)
+            })
+            .collect();
+        compile(&RawConfig { master, gateways })
+    }
+
+    #[test]
+    fn a_configuration_without_listeners_is_rejected() {
+        let errors = compile_gateways(&[r#"name = "gw" routes { path "/*" { backend = static("/tmp") } }"#]).unwrap_err();
+        assert!(errors.iter().any(|e| e.message.contains("no listener is configured")));
+
+        let errors = compile_gateways(&[]).unwrap_err();
+        assert!(errors.iter().any(|e| e.message.contains("no listener is configured")));
+    }
+
+    #[test]
+    fn a_gateway_without_listeners_is_allowed_next_to_one_with_listeners() {
+        let config = compile_gateways(&[
+            r#"name = "a" listeners { listener "http" { address = "127.0.0.1:8080" } } routes { path "/*" { backend = static("/tmp") } }"#,
+            r#"name = "b" routes { path "/*" { backend = static("/tmp") } }"#,
+        ]);
+        assert!(config.is_ok());
+    }
+
+    fn upstream_tls(servers: &str, tls: &str) -> (Option<GatewayConfig>, Vec<CompileError>) {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+        let tls = tls.replace("$F", fixtures);
+        let source = format!(
+            r#"name = "gw"
+            listeners {{ listener "http" {{ address = "127.0.0.1:8080" }} }}
+            upstreams {{ upstream "secure" {{ static_servers = {servers} tls {{ {tls} }} }} }}
+            routes {{ path "/*" {{ backend = upstream("secure") }} }}"#
+        );
+        let raw = crate::config::dsl::parser::parse_raw_gateway(&source).expect("valid syntax");
+        let mut errors = Vec::new();
+        let gateway = compile_gateway(&raw, &mut errors);
+        (gateway, errors)
+    }
+
+    #[test]
+    fn tls_versions_map_to_known_s2n_policies() {
+        for version in [TlsVersion::Tls12, TlsVersion::Tls13] {
+            let policy = pingora::tls::S2NPolicy::from_version(version.to_s2n_policy()).unwrap();
+            assert!(
+                pingora::tls::ConfigBuilder::new().set_security_policy(&policy).is_ok(),
+                "{version:?} -> {}",
+                version.to_s2n_policy()
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_tls_with_ca_and_client_certificate() {
+        let (gateway, errors) = upstream_tls(
+            r#"["10.0.0.5:8443"]"#,
+            r#"sni = "api.internal" ca = "$F/cert.pem" cert = "$F/cert.pem" key = "$F/key.pem" versions = ["TLS1.3"]"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let gateway = gateway.unwrap();
+        let tls = gateway.upstreams[0].tls.as_ref().unwrap();
+        assert_eq!(tls.sni.as_deref(), Some("api.internal"));
+        assert!(tls.verify && tls.ca.is_some() && tls.client_cert_key.is_some());
+        assert_eq!(tls.min_version, TlsVersion::Tls13);
+        assert_eq!(tls.current_fingerprint(), Some(tls.fingerprint));
+    }
+
+    #[test]
+    fn upstream_tls_rejects_a_client_key_that_does_not_match() {
+        let (_, errors) = upstream_tls(
+            r#"["https://api.internal"]"#,
+            r#"cert = "$F/cert.pem" key = "$F/other-key.pem""#,
+        );
+        assert!(fatal(&errors).iter().any(|e| e.contains("cannot be loaded")), "{errors:?}");
+
+        let (_, errors) = upstream_tls(r#"["https://api.internal"]"#, r#"cert = "$F/cert.pem""#);
+        assert!(fatal(&errors).iter().any(|e| e.contains("go together")), "{errors:?}");
+    }
+
+    #[test]
+    fn upstream_tls_needs_a_name_to_verify_ip_servers() {
+        let (_, errors) = upstream_tls(r#"["10.0.0.5:8443"]"#, "");
+        assert!(fatal(&errors).iter().any(|e| e.contains("set tls.sni")), "{errors:?}");
+
+        let (gateway, errors) = upstream_tls(r#"["10.0.0.5:8443"]"#, "verify = false");
+        assert!(fatal(&errors).is_empty());
+        assert!(errors.iter().any(|e| e.warning && e.message.contains("not verified")));
+        assert!(!gateway.unwrap().upstreams[0].tls.as_ref().unwrap().verify);
+
+        let (_, errors) = upstream_tls(r#"["https://api.internal"]"#, "");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn tls_listener(cert: &str, key: &str) -> Vec<CompileError> {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+        let (_, errors) = listener_from(&format!(
+            r#"listener "https" {{
+                address = "127.0.0.1:8443"
+                tls {{ cert = "{fixtures}/{cert}" key = "{fixtures}/{key}" }}
+            }}"#
+        ));
+        errors
+    }
+
+    #[test]
+    fn tls_files_are_loaded_at_compile_time() {
+        let errors = tls_listener("cert.pem", "key.pem");
+        assert!(errors.is_empty(), "{:?}", fatal(&errors));
+    }
+
+    #[test]
+    fn tls_fingerprint_follows_the_file_contents() {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::copy(format!("{fixtures}/cert.pem"), &cert).unwrap();
+        std::fs::copy(format!("{fixtures}/key.pem"), &key).unwrap();
+
+        let (listener, errors) = listener_from(&format!(
+            r#"listener "https" {{ address = "127.0.0.1:8443" tls {{ cert = "{}" key = "{}" }} }}"#,
+            cert.display(),
+            key.display()
+        ));
+        assert!(errors.is_empty(), "{:?}", fatal(&errors));
+
+        let listener = listener.unwrap();
+        let SecurityConfig::Tls { certs, .. } = &listener.security else {
+            panic!("not a TLS listener")
+        };
+        assert_eq!(certs.current_fingerprint(), Some(certs.fingerprint));
+
+        std::fs::copy(format!("{fixtures}/other-key.pem"), &key).unwrap();
+        assert_ne!(certs.current_fingerprint(), Some(certs.fingerprint));
+
+        std::fs::remove_file(&key).unwrap();
+        assert_eq!(certs.current_fingerprint(), None);
+    }
+
+    #[test]
+    fn tls_missing_file_reports_the_path() {
+        let errors = tls_listener("cert.pem", "missing.pem");
+        assert!(fatal(&errors).iter().any(|e| e.contains("ssl key") && e.contains("missing.pem")));
+    }
+
+    #[test]
+    fn tls_key_that_does_not_match_the_cert_is_rejected() {
+        let errors = tls_listener("cert.pem", "other-key.pem");
+        assert!(
+            fatal(&errors).iter().any(|e| e.contains("cannot be loaded")),
+            "{:?}",
+            fatal(&errors)
+        );
+    }
+
+    #[test]
+    fn tls_cert_that_is_not_a_certificate_is_rejected() {
+        let errors = tls_listener("key.pem", "key.pem");
+        assert!(
+            fatal(&errors).iter().any(|e| e.contains("cannot be loaded")),
+            "{:?}",
+            fatal(&errors)
+        );
     }
 
     #[test]

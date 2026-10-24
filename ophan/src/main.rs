@@ -80,13 +80,16 @@ fn main_entry() -> Result<(), ExitCode> {
             use nix::sys::signal::kill;
             use nix::unistd::Pid;
 
-            use ophan::sys::OsSignal;
             use ophan::sys::pid::read_pid;
+            use ophan::sys::{OsSignal, Signal};
 
             let config_path = app.config.as_ref().map(std::path::PathBuf::from);
             let (pid, _) = read_pid(app.pid_file.as_deref(), config_path.as_ref())?;
 
-            let os_signal: OsSignal = signal.into();
+            let os_signal = match signal {
+                Signal::Reload if app.all => OsSignal::SIGUSR2,
+                signal => signal.into(),
+            };
             if let Err(e) = kill(Pid::from_raw(pid), os_signal) {
                 eprintln!("Error: failed to send signal to PID {pid}: {e}");
                 return Err(ExitCode::OsErr);

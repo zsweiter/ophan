@@ -10,7 +10,7 @@ use http::HeaderValue;
 use pingora::protocols::TcpKeepalive;
 use pingora::upstreams::peer::{ALPN, HttpPeer};
 
-use crate::config::{NetworkProtocol, UpstreamAddress};
+use crate::config::{NetworkProtocol, UpstreamAddress, UpstreamTlsConfig};
 
 /// How long a resolved host backend address is reused before resolving again.
 const DNS_TTL: Duration = Duration::from_secs(30);
@@ -34,6 +34,8 @@ pub struct Backend {
     pub addr: BackendAddr,
     pub protocol: NetworkProtocol,
     pub host_addr: Option<HostAddr>,
+    /// TLS towards this server, from the `tls` block of its upstream.
+    pub tls: Option<Arc<UpstreamTlsConfig>>,
 
     stats: BackendStats,
 
@@ -90,6 +92,7 @@ impl Backend {
         Self {
             addr,
             protocol: NetworkProtocol::default(),
+            tls: None,
             stats: BackendStats::default(),
             weight: AtomicU32::new(weight),
             healthy: AtomicBool::new(true),
@@ -126,6 +129,10 @@ impl Backend {
 
     pub fn set_protocol(&mut self, protocol: NetworkProtocol) {
         self.protocol = protocol
+    }
+
+    pub fn set_tls(&mut self, tls: Option<Arc<UpstreamTlsConfig>>) {
+        self.tls = tls
     }
 }
 
@@ -182,9 +189,20 @@ impl Backend {
 
     /// Route-independent peer settings. `resolved` is the address of a host backend.
     fn build_peer(&self, resolved: Option<SocketAddr>) -> pingora::Result<HttpPeer> {
+        let host = match &self.addr {
+            BackendAddr::Host(host) => Some(host),
+            _ => None,
+        };
+        let tls = self.tls.is_some() || host.is_some_and(HostAddr::is_https);
+        let sni = match (self.tls.as_ref().and_then(|t| t.sni.as_deref()), host) {
+            (Some(sni), _) => sni.to_string(),
+            (None, Some(host)) if tls => host.sni_name().to_string(),
+            _ => String::new(),
+        };
+
         let mut peer = match (&self.addr, resolved) {
-            (BackendAddr::Tcp(addr), _) => HttpPeer::new(addr, false, String::new()),
-            (BackendAddr::Host(host), Some(addr)) => HttpPeer::new(addr, host.is_https(), host.sni_name().to_string()),
+            (BackendAddr::Tcp(addr), _) => HttpPeer::new(addr, tls, sni),
+            (BackendAddr::Host(_), Some(addr)) => HttpPeer::new(addr, tls, sni),
             (BackendAddr::Host(host), None) => {
                 return Err(pingora::Error::explain(
                     pingora::ErrorType::ConnectNoRoute,
@@ -192,10 +210,23 @@ impl Backend {
                 ));
             },
             #[cfg(unix)]
-            (BackendAddr::Uds(path), _) => HttpPeer::new_uds(&path.to_string_lossy(), false, String::new())?,
+            (BackendAddr::Uds(path), _) => HttpPeer::new_uds(&path.to_string_lossy(), tls, sni)?,
         };
 
-        let tls = matches!(&self.addr, BackendAddr::Host(host) if host.is_https());
+        if let Some(config) = &self.tls {
+            peer.options.verify_cert = config.verify;
+            peer.options.verify_hostname = config.verify;
+            peer.options.ca = config.ca.clone();
+            peer.options.use_system_certs = config.ca.is_none();
+            peer.client_cert_key = config.client_cert_key.clone();
+            peer.options.s2n_security_policy = pingora::tls::S2NPolicy::from_version(config.min_version.to_s2n_policy()).ok();
+        }
+
+        if tls {
+            // A failed handshake is reported at once instead of after the s2n blinding delay
+            // (10 to 30 s), which only protects servers from timing side channels.
+            peer.options.max_blinding_delay = Some(0);
+        }
 
         peer.options.connection_timeout = Some(Duration::from_secs(3));
         peer.options.total_connection_timeout = Some(Duration::from_secs(5));

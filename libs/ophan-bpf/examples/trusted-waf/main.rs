@@ -85,7 +85,10 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let mut trusted_v4 = HashMap::try_from(bpf.map_mut(&MAP_PORT_RULES_V4).unwrap())?;
 
-    let rule_key = PortRuleKeyV4 { port: 80, client_ip: u32::from(Ipv4Addr::new(1, 1, 1, 1)) };
+    let rule_key = PortRuleKeyV4 {
+        port: 80u16.to_be(),
+        client_ip: u32::from(Ipv4Addr::new(1, 1, 1, 1)).to_be(),
+    };
     let key = Key::new(32 + 16u32, rule_key);
 
     trusted_v4.insert(key, RULE_ACTION_DROP, 0)?;
@@ -93,7 +96,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let mut listener_ports: HashMap<_, u16, ListenerPolicy> = HashMap::try_from(bpf.map_mut(&MAP_LISTENER_POLICIES).unwrap())?;
     for port in [22u16, 80, 443, 853, 3000, 8080, 8443] {
         let policy = ListenerPolicy { default_action: DEFAULT_POLICY_ALLOW };
-        listener_ports.insert(port, policy, 0)?;
+        listener_ports.insert(port.to_be(), policy, 0)?;
     }
 
     let program: &mut Xdp = bpf.program_mut("ingress_filter").unwrap().try_into()?;

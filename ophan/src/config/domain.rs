@@ -11,7 +11,7 @@ use http::{HeaderName, HeaderValue};
 use ophan_net::http::HttpMethodSet;
 use ophan_net::tls::{ALPN, TlsVersion};
 use ophan_sec::TrustedProxies;
-use ophan_sec::l4::ListenerFirewall;
+use ophan_sec::l4::{ListenerFirewall, XdpPortRules};
 use ophan_sec::l7::WafConfig;
 
 use crate::balancer::BalanceStrategy;
@@ -108,7 +108,38 @@ pub struct TlsCerts {
     pub cert: String,
     pub key: String,
     pub client_ca: Option<Vec<u8>>, // CLIENT PEM bytes
+    pub client_ca_path: Option<String>,
     pub client_auth_required: bool,
+    /// Contents of the certificate, key and client CA files when the configuration was loaded.
+    pub fingerprint: u64,
+}
+
+impl TlsCerts {
+    /// Fingerprint of the files as they are on disk now, `None` when one cannot be read.
+    pub fn current_fingerprint(&self) -> Option<u64> {
+        let cert = std::fs::read(&self.cert).ok()?;
+        let key = std::fs::read(&self.key).ok()?;
+        let client_ca = match &self.client_ca_path {
+            Some(path) => Some(std::fs::read(path).ok()?),
+            None => None,
+        };
+
+        Some(tls_fingerprint(&cert, &key, client_ca.as_deref()))
+    }
+}
+
+pub fn tls_fingerprint(cert: &[u8], key: &[u8], client_ca: Option<&[u8]>) -> u64 {
+    contents_fingerprint([cert, key, client_ca.unwrap_or_default()])
+}
+
+pub fn contents_fingerprint<'a>(contents: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::hash::DefaultHasher::new();
+    for content in contents {
+        content.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 // ============================================================================
@@ -374,9 +405,70 @@ impl Http2Mode {
     }
 }
 
+/// Protocol a client request is made with, as a route sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestProtocol {
+    Http1,
+    Http2,
+    WebSocket,
+    Grpc,
+}
+
+/// Client protocols a route accepts. An empty set accepts every protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteProtocols(u8);
+
+impl RouteProtocols {
+    const HTTP1: u8 = 1;
+    const HTTP2: u8 = 1 << 1;
+    const WEBSOCKET: u8 = 1 << 2;
+    const GRPC: u8 = 1 << 3;
+
+    pub fn new(protocols: &[NetworkProtocol]) -> Self {
+        Self(protocols.iter().fold(0, |bits, protocol| bits | Self::bit_of(protocol)))
+    }
+
+    const fn bit_of(protocol: &NetworkProtocol) -> u8 {
+        match protocol {
+            NetworkProtocol::Http1 { allow_websocket_upgrade: false } => Self::HTTP1,
+            NetworkProtocol::Http1 { allow_websocket_upgrade: true } => Self::WEBSOCKET,
+            NetworkProtocol::Http2 { mode: Http2Mode::Standard } => Self::HTTP2,
+            NetworkProtocol::Http2 { mode: Http2Mode::Grpc } => Self::GRPC,
+        }
+    }
+
+    #[inline]
+    pub const fn is_any(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn accepts(self, protocol: RequestProtocol) -> bool {
+        let bit = match protocol {
+            RequestProtocol::Http1 => Self::HTTP1,
+            RequestProtocol::Http2 => Self::HTTP2,
+            RequestProtocol::WebSocket => Self::WEBSOCKET,
+            RequestProtocol::Grpc => Self::GRPC,
+        };
+        self.is_any() || self.0 & bit != 0
+    }
+
+    #[inline]
+    pub const fn is_grpc_only(self) -> bool {
+        self.0 == Self::GRPC
+    }
+}
+
 // ============================================================================
 // LISTENER
 // ============================================================================
+
+/// Interfaces where the XDP program drops the connections the listener `firewall` rejects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerXdp {
+    pub ifaces: Box<[ImmerStr]>,
+    pub rules: XdpPortRules,
+}
 
 #[derive(Debug, Clone)]
 pub struct ListenerConfig {
@@ -387,6 +479,8 @@ pub struct ListenerConfig {
     pub connection: ConnectionConfig,
     /// Connection access control, evaluated against the socket address.
     pub firewall: Option<Arc<ListenerFirewall>>,
+    /// The same rules, also enforced in the kernel by the XDP program.
+    pub xdp: Option<Arc<ListenerXdp>>,
     /// Original client address behind edge proxies.
     pub trusted_proxies: Option<Arc<TrustedProxies>>,
     /// File mode of a unix socket listener.
@@ -402,6 +496,7 @@ impl ListenerConfig {
             security: SecurityConfig::default(),
             connection: ConnectionConfig::default(),
             firewall: None,
+            xdp: None,
             trusted_proxies: None,
             permissions: None,
         }
@@ -445,6 +540,17 @@ impl From<NetworkTransport> for UpstreamAddress {
     }
 }
 
+impl std::fmt::Display for UpstreamAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "{addr}"),
+            Self::Host(host) => write!(f, "{host}"),
+            #[cfg(unix)]
+            Self::Uds(path) => write!(f, "unix:{path}"),
+        }
+    }
+}
+
 impl TryFrom<&str> for UpstreamAddress {
     type Error = String;
 
@@ -458,7 +564,7 @@ pub struct UpstreamConfig {
     pub id: UpstreamId,
     pub name: ImmerStr,
     pub servers: Box<[UpstreamServer]>,
-    pub tls: Option<UpstreamTlsConfig>,
+    pub tls: Option<Arc<UpstreamTlsConfig>>,
     pub balance_strategy: BalanceStrategy,
     pub health_check: Option<HealthCheckConfig>, // Onlly when server list is greather than 1
     pub circuit_breaker: Option<CircuitBreakerConfig>, // Promoted from planned
@@ -478,13 +584,51 @@ impl UpstreamServer {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// TLS towards the servers of an upstream (`tls { ... }`).
+#[derive(Clone)]
 pub struct UpstreamTlsConfig {
-    pub insecure_skip_verify: bool,
-    pub hosts: Option<Box<[String]>>,
-    pub ca_cert: Option<Box<[u8]>>,
-    pub client_cert: Option<Box<[u8]>>,
-    pub client_key: Option<Box<[u8]>>,
+    /// Name sent in SNI and verified against the certificate; `None` uses the host of each
+    /// server address.
+    pub sni: Option<String>,
+    /// Verify the certificate chain and the name of the server.
+    pub verify: bool,
+    /// Trusted CA instead of the system store.
+    pub ca: Option<Arc<pingora::protocols::tls::CaType>>,
+    /// Client certificate and key presented to the servers (mTLS).
+    pub client_cert_key: Option<Arc<pingora::utils::tls::CertKey>>,
+    pub min_version: TlsVersion,
+    /// The CA, certificate and key files, to notice when they change on disk.
+    pub files: Box<[String]>,
+    pub fingerprint: u64,
+}
+
+impl UpstreamTlsConfig {
+    /// Fingerprint of the files as they are on disk now, `None` when one cannot be read.
+    pub fn current_fingerprint(&self) -> Option<u64> {
+        let contents = self.files.iter().map(std::fs::read).collect::<Result<Vec<_>, _>>().ok()?;
+        Some(contents_fingerprint(contents.iter().map(Vec::as_slice)))
+    }
+}
+
+impl PartialEq for UpstreamTlsConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.sni == other.sni
+            && self.verify == other.verify
+            && self.min_version == other.min_version
+            && self.files == other.files
+            && self.fingerprint == other.fingerprint
+    }
+}
+
+impl std::fmt::Debug for UpstreamTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamTlsConfig")
+            .field("sni", &self.sni)
+            .field("verify", &self.verify)
+            .field("min_version", &self.min_version)
+            .field("files", &self.files)
+            .finish()
+    }
 }
 
 /// Health check configuration for upstream servers (path, interval, thresholds).
@@ -563,7 +707,7 @@ pub struct RoutesConfig {
     pub path: String,
     pub hosts: Box<[String]>,
     pub methods: HttpMethodSet,
-    pub protocols: Box<[NetworkProtocol]>,
+    pub protocols: RouteProtocols,
     pub backend: BackendTarget,
 
     // resolved policy configs
@@ -909,5 +1053,36 @@ mod tests {
     #[test]
     fn test_tls_version_default() {
         assert_eq!(TlsVersion::default(), TlsVersion::Tls12);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Route protocols
+    // ---------------------------------------------------------------------------
+
+    fn route_protocols(names: &[&str]) -> RouteProtocols {
+        let protocols: Vec<NetworkProtocol> = names.iter().map(|n| n.parse().unwrap()).collect();
+        RouteProtocols::new(&protocols)
+    }
+
+    #[test]
+    fn test_route_protocols_empty_accepts_everything() {
+        let any = route_protocols(&[]);
+        assert!(any.is_any());
+        for p in [RequestProtocol::Http1, RequestProtocol::Http2, RequestProtocol::WebSocket, RequestProtocol::Grpc] {
+            assert!(any.accepts(p));
+        }
+    }
+
+    #[test]
+    fn test_route_protocols_accept_only_listed() {
+        let ws = route_protocols(&["websocket"]);
+        assert!(ws.accepts(RequestProtocol::WebSocket));
+        assert!(!ws.accepts(RequestProtocol::Http1));
+        assert!(!ws.accepts(RequestProtocol::Grpc));
+
+        let grpc = route_protocols(&["grpc"]);
+        assert!(grpc.is_grpc_only());
+        assert!(!grpc.accepts(RequestProtocol::Http2));
+        assert!(!route_protocols(&["grpc", "http2"]).is_grpc_only());
     }
 }

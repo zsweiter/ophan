@@ -40,6 +40,9 @@ pub struct CliApp {
     #[arg(short = "P", flag = "--pid-file", help = "Override default PID file path")]
     pub pid_file: Option<String>,
 
+    #[arg(flag = "--all", help = "With '-s reload': hand every listener over to a new process")]
+    pub all: bool,
+
     #[arg(subcommand)]
     pub cmd: Option<Command>,
 }
@@ -49,6 +52,39 @@ impl CliApp {
         if matches!(self.cmd, Some(Command::Test)) && self.config.is_none() {
             return Err("The '--test' flag requires a configuration file via '-c' or '--config'.".into());
         }
+        #[cfg(unix)]
+        if self.all && !matches!(self.cmd, Some(Command::Signal(Signal::Reload))) {
+            return Err("The '--all' flag only applies to '-s reload'.".into());
+        }
+        #[cfg(not(unix))]
+        if self.all {
+            return Err("The '--all' flag only applies to '-s reload'.".into());
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CliApp, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        CliApp::parse_from(&args).and_then(|app| app.validate().map(|()| app))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_all() {
+        let app = parse(&["-s", "reload", "--all", "-c", "/etc/ophan/master.conf"]).unwrap();
+        assert!(app.all);
+        assert_eq!(app.cmd, Some(Command::Signal(Signal::Reload)));
+
+        assert!(!parse(&["-s", "reload"]).unwrap().all);
+    }
+
+    #[test]
+    fn all_needs_reload() {
+        assert!(parse(&["--all", "-t", "-c", "x"]).is_err());
     }
 }

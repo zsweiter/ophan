@@ -13,8 +13,8 @@ use crate::gateway::listener::ListenerTable;
 use crate::metrics::{CONFIG_RELOADS, RouteMetrics};
 
 use crate::config::{
-    BackendTarget, GatewayConfig, HeaderMutations, ListenerConfig, OphanConfig, RouteStreaming, RouteTimeouts, RoutesConfig,
-    UpstreamAddress, load_config,
+    BackendTarget, GatewayConfig, HeaderMutations, ListenerConfig, OphanConfig, RouteProtocols, RouteStreaming, RouteTimeouts,
+    RoutesConfig, SecurityConfig, UpstreamAddress, load_config,
 };
 
 use crate::middlewares::auth::AuthConfig;
@@ -22,6 +22,7 @@ use crate::middlewares::cors::CorsConfig;
 use crate::middlewares::helmet::HelmetConfig;
 use crate::middlewares::limiter::LimiterConfig;
 use crate::middlewares::rewrites::RewriteEngine;
+use crate::sys::xdp::XdpFirewalls;
 
 /// Result of a config reload attempt.
 pub enum ReloadOutcome {
@@ -30,12 +31,13 @@ pub enum ReloadOutcome {
     /// Non-listener config was hot-swapped; new requests use the updated config.
     Swapped,
     /// Listeners changed — requires a full graceful upgrade via pingora.
-    NeedsUpgrade,
+    NeedsUpgrade(&'static str),
 }
 
 pub struct HttpRoute {
     pub backend: BackendTarget,
     pub methods: HttpMethodSet,
+    pub protocols: RouteProtocols,
     pub rewrite: Option<RewriteEngine>,
 
     pub auth_policy: Option<Arc<AuthConfig>>,
@@ -92,6 +94,7 @@ impl AppContext {
                     BackendTarget::Upstream(u) => BackendTarget::Upstream(Arc::clone(u)),
                 },
                 methods: route.methods.clone(),
+                protocols: route.protocols,
                 rewrite: rewrite_rules,
                 auth_policy: route.auth.clone(),
                 waf_policy: route.waf.clone(),
@@ -157,9 +160,9 @@ impl AppContext {
                     .map(|server| {
                         let addr = BackendAddr::from(&server.address);
 
-                        let reused = old_backends
-                            .as_ref()
-                            .and_then(|olds| olds.iter().find(|b| b.addr == addr && b.protocol == server.protocol));
+                        let reused = old_backends.as_ref().and_then(|olds| {
+                            olds.iter().find(|b| b.addr == addr && b.protocol == server.protocol && b.tls == up.tls)
+                        });
 
                         if let Some(backend) = reused {
                             backend.set_weight(server.weight);
@@ -175,6 +178,7 @@ impl AppContext {
                         };
 
                         backend.set_protocol(server.protocol.clone());
+                        backend.set_tls(up.tls.clone());
 
                         Arc::new(backend)
                     })
@@ -196,11 +200,16 @@ impl AppContext {
 pub struct AppState {
     pub config: ArcSwap<OphanConfig>,
     pub gateways: AHashMap<ImmerStr, Arc<ArcSwap<AppContext>>>,
+    pub xdp: XdpFirewalls,
 }
 
 impl AppState {
     pub fn new(config: OphanConfig, gateways: AHashMap<ImmerStr, Arc<ArcSwap<AppContext>>>) -> Self {
-        Self { config: ArcSwap::from_pointee(config), gateways }
+        Self {
+            config: ArcSwap::from_pointee(config),
+            gateways,
+            xdp: XdpFirewalls::default(),
+        }
     }
 
     /// Re-parse config files and apply changes if safe.
@@ -215,7 +224,7 @@ impl AppState {
         let label = match outcome {
             ReloadOutcome::NoChange => "unchanged",
             ReloadOutcome::Swapped => "swapped",
-            ReloadOutcome::NeedsUpgrade => "upgrade",
+            ReloadOutcome::NeedsUpgrade(_) => "upgrade",
         };
         CONFIG_RELOADS.with_label_values(&[label]).inc();
 
@@ -226,7 +235,14 @@ impl AppState {
         let current = self.config.load();
 
         if !self.any_file_changed(&current) {
-            return ReloadOutcome::NoChange;
+            // The TLS acceptors load their files once, a renewed certificate needs a new process.
+            if tls_files_changed(&current) {
+                return ReloadOutcome::NeedsUpgrade("TLS certificate files changed");
+            }
+            // Upstream TLS files are loaded with the backends, which a reload rebuilds.
+            if !upstream_tls_files_changed(&current) {
+                return ReloadOutcome::NoChange;
+            }
         }
 
         let new_config = match load_config() {
@@ -243,15 +259,15 @@ impl AppState {
         if current.gateways.len() != new_config.gateways.len()
             || !current.gateways.keys().all(|k| new_config.gateways.contains_key(k))
         {
-            return ReloadOutcome::NeedsUpgrade;
+            return ReloadOutcome::NeedsUpgrade("gateways changed");
         }
 
         if self.listeners_changed(&current.listeners, &new_config.listeners) {
-            return ReloadOutcome::NeedsUpgrade;
+            return ReloadOutcome::NeedsUpgrade("listeners or their TLS files changed");
         }
 
         if current.master.metrics != new_config.master.metrics {
-            return ReloadOutcome::NeedsUpgrade;
+            return ReloadOutcome::NeedsUpgrade("metrics changed");
         }
 
         // Build all new contexts first (all-or-nothing: if any fails, swap nothing)
@@ -272,13 +288,16 @@ impl AppState {
         }
 
         // Atomic swap: update config, then each gateway context
-        self.config.store(Arc::new(new_config));
+        let new_config = Arc::new(new_config);
+        self.config.store(Arc::clone(&new_config));
 
         for (name, ctx) in new_contexts {
             if let Some(swap) = self.gateways.get(&name) {
                 swap.store(ctx);
             }
         }
+
+        self.xdp.apply(&new_config);
 
         ReloadOutcome::Swapped
     }
@@ -303,4 +322,21 @@ impl AppState {
 
         a.iter().zip(b.iter()).any(|(a, b)| a.address != b.address || a.security != b.security)
     }
+}
+
+/// Whether a certificate, key or client CA file of a TLS listener changed since it was loaded.
+fn tls_files_changed(config: &OphanConfig) -> bool {
+    config.listeners.iter().any(|listener| match &listener.security {
+        SecurityConfig::Tls { certs, .. } => certs.current_fingerprint() != Some(certs.fingerprint),
+        SecurityConfig::Plaintext => false,
+    })
+}
+
+/// Whether a CA, certificate or key file of an upstream `tls` block changed since it was loaded.
+fn upstream_tls_files_changed(config: &OphanConfig) -> bool {
+    config
+        .upstreams
+        .iter()
+        .filter_map(|upstream| upstream.tls.as_deref())
+        .any(|tls| tls.current_fingerprint() != Some(tls.fingerprint))
 }

@@ -3,10 +3,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let build_xdp = env::var("ENABLE_XDP").unwrap_or_default();
+    let linux = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
 
-    if build_xdp != "1" && build_xdp != "true" {
-        println!("cargo:rerun-if-env-changed=ENABLE_XDP");
+    if env::var_os("CARGO_FEATURE_XDP").is_none() || !linux {
         return Ok(());
     }
 

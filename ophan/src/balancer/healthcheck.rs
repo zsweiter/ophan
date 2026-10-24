@@ -45,31 +45,33 @@ impl HealthChecker {
 
         stream::iter(backends.iter())
             .for_each_concurrent(CHECK_CONCURRENCY, |backend| async move {
-                let ok = Self::check_backend(&backend.addr, health).await;
+                let ok = Self::check_backend(&backend.addr, backend.tls.is_some(), health).await;
                 backend.report_check(ok, health.healthy_threshold, health.unhealthy_threshold);
             })
             .await;
     }
 
-    async fn check_backend(addr: &BackendAddr, health: &HealthCheckConfig) -> bool {
+    /// TLS backends are checked at the TCP level only.
+    async fn check_backend(addr: &BackendAddr, tls: bool, health: &HealthCheckConfig) -> bool {
         let probe = async {
+            let path = if tls { None } else { health.path.as_deref() };
+
             match addr {
                 BackendAddr::Tcp(socket_addr) => {
                     let stream = TcpStream::connect(socket_addr).await?;
-                    Self::probe_http(stream, &socket_addr.to_string(), health.path.as_deref()).await
+                    Self::probe_http(stream, &socket_addr.to_string(), path).await
                 },
 
-                // TLS backends are checked at the TCP level only.
                 BackendAddr::Host(host_addr) => {
                     let stream = TcpStream::connect(host_addr.into_parts()).await?;
-                    let path = if host_addr.is_https() { None } else { health.path.as_deref() };
+                    let path = if host_addr.is_https() { None } else { path };
                     Self::probe_http(stream, host_addr.host(), path).await
                 },
 
                 #[cfg(unix)]
-                BackendAddr::Uds(path) => {
-                    let stream = tokio::net::UnixStream::connect(path.as_ref()).await?;
-                    Self::probe_http(stream, "localhost", health.path.as_deref()).await
+                BackendAddr::Uds(uds) => {
+                    let stream = tokio::net::UnixStream::connect(uds.as_ref()).await?;
+                    Self::probe_http(stream, "localhost", path).await
                 },
             }
         };

@@ -1,7 +1,7 @@
 use aya::{
     Ebpf, Pod,
     maps::{HashMap, LpmTrie, MapData, lpm_trie::Key},
-    programs::{Xdp, XdpMode, xdp::XdpLinkId},
+    programs::{ProgramError, Xdp, XdpMode, xdp::XdpLinkId},
 };
 use flatkit::net::{IpNet, Ipv4Net, Ipv6Net};
 use std::net::IpAddr;
@@ -38,9 +38,9 @@ pub struct ListenerPolicy {
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRuleKeyV4 {
-    /// Target destination port (same u16 representation used by the kernel).
+    /// Target destination port in network byte order.
     pub port: u16,
-    /// Client IPv4 address (same u32 representation used by the kernel).
+    /// Client IPv4 address in network byte order.
     pub client_ip: u32,
 }
 
@@ -48,7 +48,7 @@ pub struct PortRuleKeyV4 {
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRuleKeyV6 {
-    /// Target destination port (same u16 representation used by the kernel).
+    /// Target destination port in network byte order.
     pub port: u16,
     /// Client IPv6 address bytes (network byte order).
     pub client_ip: [u8; 16],
@@ -64,11 +64,65 @@ const RULE_ACTION_PASS: u8 = 2;
 
 /// Default listener policy values (must match `types.rs::DefaultPolicy`).
 const DEFAULT_POLICY_ALLOW: u8 = 0;
+const DEFAULT_POLICY_DENY: u8 = 1;
 
 /// Prefix length for a `/32` IPv4 per-port rule: 16 bits port + 32 bits IP.
 const V4_FULL_PREFIX_LEN: u8 = 32;
 /// Prefix length for a `/128` IPv6 per-port rule: 16 bits port + 128 bits IP.
 const V6_FULL_PREFIX_LEN: u8 = 128;
+
+/// Why the program could not be attached to an interface.
+#[derive(Debug)]
+pub struct AttachError {
+    /// Another XDP program holds the interface, e.g. the previous process during an upgrade.
+    pub busy: bool,
+    pub message: String,
+}
+
+impl AttachError {
+    fn other(message: String) -> Self {
+        Self { busy: false, message }
+    }
+
+    fn from_program(iface: &str, error: ProgramError) -> Self {
+        let os_error = match &error {
+            ProgramError::SyscallError(e) => e.io_error.raw_os_error(),
+            ProgramError::XdpError(aya::programs::xdp::XdpError::NetlinkError(e)) => e.raw_os_error(),
+            _ => None,
+        };
+
+        let kind = os_error.map(|code| std::io::Error::from_raw_os_error(code).kind());
+
+        Self {
+            busy: matches!(
+                kind,
+                Some(std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::AlreadyExists)
+            ),
+            message: format!("failed to attach XDP to {iface}: {}", error_chain(&error)),
+        }
+    }
+}
+
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The error followed by its sources, which carry the OS error (e.g. a missing capability).
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
+}
 
 /// XDP-backed ingress filter.
 ///
@@ -105,7 +159,7 @@ impl XdpBackend {
         allowed_on: &[(IpNet, u16)],
         blocked_on: &[(IpNet, u16)],
     ) -> Result<Self, String> {
-        let mut ebpf = Ebpf::load(XDP_BYTES).map_err(|e| format!("Failed to load eBPF bytecode: {e}"))?;
+        let mut ebpf = Ebpf::load(XDP_BYTES).map_err(|e| format!("failed to load the eBPF program: {}", error_chain(&e)))?;
 
         let listener_policies =
             HashMap::try_from(ebpf.take_map(MAP_LISTENER_POLICIES).expect("LISTENER_POLICIES map must exist in eBPF bytecode"))
@@ -152,8 +206,8 @@ impl XdpBackend {
         Ok(backend)
     }
 
-    /// Attaches the XDP program to the given interface.
-    pub fn attach(&mut self, iface: &str, flags: XdpMode) -> Result<(), String> {
+    /// Loads the program into the kernel, once, and attaches it to the given interface.
+    pub fn attach(&mut self, iface: &str, mode: XdpMode) -> Result<(), AttachError> {
         if self.link.is_some() {
             return Ok(());
         }
@@ -163,16 +217,40 @@ impl XdpBackend {
             .program_mut(&self.program_name)
             .expect("XDP program must exist")
             .try_into()
-            .map_err(|e| format!("Failed to cast program to XDP: {e}"))?;
+            .map_err(|e| AttachError::other(format!("failed to cast program to XDP: {e}")))?;
 
-        let link_id = program.attach(iface, flags).map_err(|e| format!("Failed to attach XDP to {iface}: {e}"))?;
+        match program.load() {
+            Ok(()) | Err(ProgramError::AlreadyLoaded) => {},
+            Err(e) => {
+                return Err(AttachError::other(format!(
+                    "the kernel rejected the XDP program: {}",
+                    error_chain(&e)
+                )));
+            },
+        }
+
+        let link_id = program.attach(iface, mode).map_err(|e| AttachError::from_program(iface, e))?;
 
         self.link = Some(link_id);
         Ok(())
     }
 
+    /// Sets the policy of a listener port: `deny_by_default` drops every source without an
+    /// explicit pass rule.
+    pub fn set_port_policy(&mut self, port: u16, deny_by_default: bool) -> Result<(), String> {
+        let policy = ListenerPolicy {
+            default_action: if deny_by_default {
+                DEFAULT_POLICY_DENY
+            } else {
+                DEFAULT_POLICY_ALLOW
+            },
+        };
+        self.listener_policies
+            .insert(port.to_be(), policy, 0)
+            .map_err(|e| format!("insert listener policy for port {port}: {e}"))
+    }
+
     /// Detaches the XDP program if it is currently attached.
-    #[allow(dead_code)]
     pub fn detach(&mut self) -> Result<(), String> {
         if let Some(link_id) = self.link.take() {
             let program: &mut Xdp = self
@@ -196,7 +274,10 @@ impl XdpBackend {
         if prefix > 16 + V4_FULL_PREFIX_LEN {
             return Err(format!("invalid IPv4 prefix length for per-port rule: {prefix}"));
         }
-        let rule_key = PortRuleKeyV4 { port, client_ip: u32::from(network.ip()) };
+        let rule_key = PortRuleKeyV4 {
+            port: port.to_be(),
+            client_ip: u32::from(network.ip()).to_be(),
+        };
         let key = Key::new(prefix as u32, rule_key);
         self.port_rules_v4
             .insert(&key, action, 0)
@@ -205,7 +286,10 @@ impl XdpBackend {
 
     fn remove_port_rule_v4(&mut self, network: Ipv4Net, port: u16) -> Result<(), String> {
         let prefix = 16 + network.prefix();
-        let rule_key = PortRuleKeyV4 { port, client_ip: u32::from(network.ip()) };
+        let rule_key = PortRuleKeyV4 {
+            port: port.to_be(),
+            client_ip: u32::from(network.ip()).to_be(),
+        };
         let key = Key::new(prefix as u32, rule_key);
         self.port_rules_v4
             .remove(&key)
@@ -217,7 +301,7 @@ impl XdpBackend {
         if prefix > 16 + V6_FULL_PREFIX_LEN {
             return Err(format!("invalid IPv6 prefix length for per-port rule: {prefix}"));
         }
-        let rule_key = PortRuleKeyV6 { port, client_ip: network.ip().octets() };
+        let rule_key = PortRuleKeyV6 { port: port.to_be(), client_ip: network.ip().octets() };
         let key = Key::new(prefix as u32, rule_key);
         self.port_rules_v6
             .insert(&key, action, 0)
@@ -226,7 +310,7 @@ impl XdpBackend {
 
     fn remove_port_rule_v6(&mut self, network: Ipv6Net, port: u16) -> Result<(), String> {
         let prefix = 16 + network.prefix();
-        let rule_key = PortRuleKeyV6 { port, client_ip: network.ip().octets() };
+        let rule_key = PortRuleKeyV6 { port: port.to_be(), client_ip: network.ip().octets() };
         let key = Key::new(prefix as u32, rule_key);
         self.port_rules_v6
             .remove(&key)
@@ -306,13 +390,13 @@ impl IngressBackend for XdpBackend {
     fn allow_port(&mut self, port: u16) -> Result<(), Self::Error> {
         let policy = ListenerPolicy { default_action: DEFAULT_POLICY_ALLOW };
         self.listener_policies
-            .insert(port, policy, 0)
+            .insert(port.to_be(), policy, 0)
             .map_err(|e| format!("insert listener policy for port {port}: {e}"))
     }
 
     fn remove_port(&mut self, port: u16) -> Result<(), Self::Error> {
         self.listener_policies
-            .remove(&port)
+            .remove(&port.to_be())
             .map_err(|e| format!("remove listener policy for port {port}: {e}"))
     }
 

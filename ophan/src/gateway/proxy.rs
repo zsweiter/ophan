@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::balancer::{Backend, BalancerError};
-use crate::config::{BackendTarget, GatewayConfig, StaticUpstream};
+use crate::config::{BackendTarget, GatewayConfig, RequestProtocol, RouteProtocols, StaticUpstream};
 use crate::gateway::error::{self, ErrorKind, GatewayError, build_error_body};
 use crate::gateway::forwarding::Forwarding;
 use crate::logging::RequestId;
@@ -237,6 +237,12 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
                 return Box::pin(self.early_reject(session, ctx, error)).await;
             },
         };
+
+        if !route.protocols.is_any()
+            && let Some(error) = protocol_rejection(route.protocols, request)
+        {
+            return Box::pin(self.early_reject(session, ctx, error)).await;
+        }
 
         if let Some(headers) = route.headers.as_ref() {
             headers.apply_to_client_request(session.req_header_mut());
@@ -641,5 +647,91 @@ impl OphanGateway {
         self.terminate_response(session, ctx, response).await?;
 
         Ok(RequestFlow::TERMINATE)
+    }
+}
+
+/// Classifies the request: a WebSocket upgrade, a gRPC call, or plain HTTP by version.
+fn request_protocol(request: &RequestHeader) -> RequestProtocol {
+    let headers = &request.headers;
+
+    let websocket = headers
+        .get(header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    if websocket {
+        return RequestProtocol::WebSocket;
+    }
+
+    let grpc = headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().get(..16).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"application/grpc")));
+    if grpc {
+        return RequestProtocol::Grpc;
+    }
+
+    if request.version == http::Version::HTTP_2 {
+        RequestProtocol::Http2
+    } else {
+        RequestProtocol::Http1
+    }
+}
+
+/// `415` when a gRPC-only route gets anything else, `426` for any other protocol the route
+/// does not accept.
+fn protocol_rejection(accepted: RouteProtocols, request: &RequestHeader) -> Option<GatewayError> {
+    if accepted.accepts(request_protocol(request)) {
+        return None;
+    }
+
+    Some(if accepted.is_grpc_only() {
+        GatewayError::new(ErrorKind::UnsupportedMediaType)
+    } else {
+        GatewayError::explain(
+            ErrorKind::Other(StatusCode::UPGRADE_REQUIRED),
+            "This route does not accept the request protocol",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(headers: &[(&'static str, &'static str)], version: http::Version) -> RequestHeader {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.set_version(version);
+        for (name, value) in headers {
+            req.insert_header(*name, *value).unwrap();
+        }
+        req
+    }
+
+    #[test]
+    fn request_protocol_classification() {
+        let ws = request(&[("upgrade", "WebSocket"), ("connection", "upgrade")], http::Version::HTTP_11);
+        assert_eq!(request_protocol(&ws), RequestProtocol::WebSocket);
+
+        let grpc = request(&[("content-type", "application/grpc+proto")], http::Version::HTTP_2);
+        assert_eq!(request_protocol(&grpc), RequestProtocol::Grpc);
+
+        assert_eq!(request_protocol(&request(&[], http::Version::HTTP_2)), RequestProtocol::Http2);
+        assert_eq!(
+            request_protocol(&request(&[], http::Version::HTTP_11)),
+            RequestProtocol::Http1
+        );
+    }
+
+    #[test]
+    fn protocol_rejection_status() {
+        let plain = request(&[], http::Version::HTTP_11);
+
+        let grpc_only = RouteProtocols::new(&["grpc".parse().unwrap()]);
+        let error = protocol_rejection(grpc_only, &plain).unwrap();
+        assert_eq!(StatusCode::from(error.kind), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let websocket = RouteProtocols::new(&["websocket".parse().unwrap()]);
+        let error = protocol_rejection(websocket, &plain).unwrap();
+        assert_eq!(StatusCode::from(error.kind), StatusCode::UPGRADE_REQUIRED);
+
+        assert!(protocol_rejection(RouteProtocols::default(), &plain).is_none());
     }
 }

@@ -2,13 +2,13 @@ use ahash::AHashSet;
 use flatkit::net::IpNet;
 use std::net::IpAddr;
 
-use backend::IngressBackend;
+pub(crate) use backend::IngressBackend;
 
 mod backend;
 mod software;
 
 #[cfg(all(target_os = "linux", feature = "xdp"))]
-mod xdp;
+pub(crate) mod xdp;
 
 /// Final decision returned by the filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

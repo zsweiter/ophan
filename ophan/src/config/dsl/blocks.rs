@@ -103,6 +103,8 @@ pub struct RawListener<'a> {
 pub struct RawFirewall<'a> {
     pub allow: Vec<&'a str>,
     pub deny: Vec<&'a str>,
+    /// Network interfaces where the XDP program also enforces the rules.
+    pub ifaces: Vec<&'a str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -152,7 +154,7 @@ pub struct RawUpstream<'a> {
     pub name: &'a str,
     pub balance_strategy: Option<&'a str>,
     pub static_servers: Vec<RawUpstreamServer<'a>>,
-    pub security: Option<RawUpstreamSecurity<'a>>,
+    pub tls: Option<RawUpstreamTls<'a>>,
     pub health_check: Option<RawHealthCheck<'a>>,
     // planed
     pub circuit_breaker: Option<RawCircuitBreaker>,
@@ -167,14 +169,14 @@ pub struct RawUpstreamServer<'a> {
     pub protocol: Option<&'a str>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RawUpstreamSecurity<'a> {
-    pub insecure_skip_verify: Option<bool>,
-    pub hosts: Option<Vec<&'a str>>,
+/// `tls { ... }` of an upstream: TLS (and mTLS) towards its servers.
+#[derive(Debug, Clone, Default)]
+pub struct RawUpstreamTls<'a> {
+    pub sni: Option<&'a str>,
+    pub verify: Option<bool>,
+    pub ca: Option<&'a str>,
     pub cert: Option<&'a str>,
     pub key: Option<&'a str>,
-    pub client_ca: Option<&'a str>,
-    pub client_auth: Option<&'a str>,
     pub versions: Vec<&'a str>,
 }
 

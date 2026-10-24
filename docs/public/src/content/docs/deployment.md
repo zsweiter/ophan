@@ -115,8 +115,20 @@ Routes, upstreams and policies are swapped in place; in-flight requests finish o
 configuration. Backends that did not change keep their health state and rate-limit counters
 of unchanged policies are kept.
 
-When listeners, gateways or the `metrics` block change, or the binary was replaced, the reload
-hands over to a new process instead (see below).
+When listeners, gateways or the `metrics` block change, a TLS certificate, key or client CA
+file changed on disk, or the binary was replaced, the reload hands over to a new process
+instead (see below). A renewed certificate written over the same file name is picked up by a
+plain reload:
+
+```bash
+sudo certbot renew --deploy-hook "systemctl reload ophan"
+```
+
+To hand everything over to a new process even when nothing changed:
+
+```bash
+sudo ophan -s reload --all       # or: kill -USR2 $(cat /var/run/ophan/ophan.pid)
+```
 
 ## Upgrade
 
@@ -135,10 +147,12 @@ tools.
 
 A reload (`SIGHUP`, `systemctl reload ophan` or `ophan -s reload`) hands the listeners over
 to a new process when the binary on disk was replaced (by `ophan --upgrade`, a package or a
-copy) or when listeners, gateways or the `metrics` block changed. The new binary first has to
-accept the current configuration; if it does not, the running process keeps serving and logs
-the reason. The new process receives the listening sockets, and the old one stops accepting
-and drains its in-flight requests.
+copy), when listeners, gateways or the `metrics` block changed, or when the TLS files of a
+listener changed; `ophan -s reload --all` (`SIGUSR2`) always does. The new binary first has
+to accept the current configuration; if it does not, the running process keeps serving and
+logs the reason. The new process receives the listening sockets, and the old one stops
+accepting and drains its in-flight requests. For a few seconds both accept connections, so a
+client may still get the previous certificate right after a renewal.
 
 Under systemd the unit runs with `Type=notify`: the new process reports itself as the main
 process, so systemd follows the upgrade instead of restarting the service.

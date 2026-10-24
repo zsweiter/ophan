@@ -630,16 +630,16 @@ fn seed_listener(bpf: &mut Ebpf, port: u16, default_action: u8) {
     let mut map: HashMap<&mut aya::maps::MapData, u16, ListenerPolicy> =
         HashMap::try_from(bpf.map_mut("LISTENER_POLICIES").expect("LISTENER_POLICIES map"))
             .expect("LISTENER_POLICIES must be a HashMap");
-    map.insert(port, ListenerPolicy { default_action }, 0).expect("insert listener policy");
+    map.insert(port.to_be(), ListenerPolicy { default_action }, 0).expect("insert listener policy");
 }
 
 /// Seeds `PORT_RULES_V4` with a PASS/DROP rule for `(port, cidr)`.
 fn seed_rule_v4(bpf: &mut Ebpf, port: u16, cidr: ([u8; 4], u8), action: u8) {
     let mut map: LpmTrie<&mut aya::maps::MapData, PortRuleKeyV4, u8> =
         LpmTrie::try_from(bpf.map_mut("PORT_RULES_V4").expect("PORT_RULES_V4 map")).expect("PORT_RULES_V4 must be an LpmTrie");
-    let client_ip = u32::from_be_bytes(cidr.0);
+    let client_ip = u32::from_ne_bytes(cidr.0);
     let prefix = 16 + cidr.1; // 16 bits port + CIDR bits
-    let key = Key::new(prefix as u32, PortRuleKeyV4 { port, client_ip });
+    let key = Key::new(prefix as u32, PortRuleKeyV4 { port: port.to_be(), client_ip });
     map.insert(&key, action, 0).expect("insert PORT_RULES_V4 rule");
 }
 
@@ -648,7 +648,7 @@ fn seed_rule_v6(bpf: &mut Ebpf, port: u16, cidr: ([u8; 16], u8), action: u8) {
     let mut map: LpmTrie<&mut aya::maps::MapData, PortRuleKeyV6, u8> =
         LpmTrie::try_from(bpf.map_mut("PORT_RULES_V6").expect("PORT_RULES_V6 map")).expect("PORT_RULES_V6 must be an LpmTrie");
     let prefix = 16 + cidr.1; // 16 bits port + CIDR bits
-    let key = Key::new(prefix as u32, PortRuleKeyV6 { port, client_ip: cidr.0 });
+    let key = Key::new(prefix as u32, PortRuleKeyV6 { port: port.to_be(), client_ip: cidr.0 });
     map.insert(&key, action, 0).expect("insert PORT_RULES_V6 rule");
 }
 

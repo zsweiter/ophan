@@ -59,7 +59,7 @@ impl TlsVersion {
             // "default_tls13" is industry standard for TLS 1.2 floor with TLS 1.3 preferences
             Self::Tls12 => "default_tls13",
             // This forces strict 1.3 exclusive handshakes
-            Self::Tls13 => "20240415",
+            Self::Tls13 => "20250414",
         }
     }
 
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn test_tls_version_to_s2n_policy() {
         assert_eq!(TlsVersion::Tls12.to_s2n_policy(), "default_tls13");
-        assert_eq!(TlsVersion::Tls13.to_s2n_policy(), "20240415");
+        assert_eq!(TlsVersion::Tls13.to_s2n_policy(), "20250414");
     }
 
     #[test]

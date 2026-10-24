@@ -152,6 +152,7 @@ listeners {
         firewall {
             allow = ["10.0.0.0/8"]
             deny  = ["10.0.0.66/32"]
+            iface = "eth0"                  # optional, XDP (Linux)
         }
 
         trusted_proxies {
@@ -178,7 +179,7 @@ listeners {
 | `address`        | `Address`       | Yes      | Bind address or UNIX socket                           |
 | `protocols`      | `Array<String>` | Yes      | `http1`, `http2`, `grpc`, `websocket`, `https`, `wss` |
 | `tls`            | `Block`         | No       | TLS/mTLS (required on `:443`)                         |
-| `firewall`        | `Block`         | No       | Connection access control (`allow`, `deny`)            |
+| `firewall`        | `Block`         | No       | Connection access control (`allow`, `deny`, `iface`)   |
 | `trusted_proxies` | `Block`         | No       | Original client address behind edge proxies            |
 | `permissions`     | `String`        | No       | Octal file mode of a UNIX socket (e.g. `"0660"`)       |
 | `limits`         | `Block`         | No       | Connection / size limits (planned)                    |
@@ -199,7 +200,7 @@ upstreams {
             { address = "api-2:8080", weight = 50 }
         ]
 
-        security { ... }        # planned — upstream TLS
+        tls { ... }             # TLS / mTLS towards the servers
         health_check { ... }    # planned
         circuit_breaker { ... } # planned
         discovery { ... }       # planned
@@ -212,6 +213,7 @@ upstreams {
 | ------------------ | -------- | -------- | --------------------------------------------- |
 | `balance_strategy` | `String` | No       | `round_robin`, `ip_hash`, `least_connections` |
 | `static_servers`   | `Array`  | Yes      | Plain addresses and/or weighted objects       |
+| `tls`              | `Block`  | No       | TLS / mTLS towards the servers (`sni`, `ca`, `cert`, `key`, `versions`, `verify`) |
 
 `static_servers` item variants:
 
@@ -220,7 +222,7 @@ upstreams {
 | Plain address   | `"api-1:8080"`                            |
 | Weighted object | `{ address = "api-2:8080", weight = 50 }` |
 
-See [Load Balancing](/load-balancing) for `security`, `health_check`, `circuit_breaker`, `discovery`, and `registry` details.
+See [Load Balancing](/load-balancing) for `tls`, `health_check`, `circuit_breaker`, `discovery`, and `registry` details.
 
 ---
 

@@ -127,6 +127,7 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
     }
 
     let app_state = Arc::new(AppState::new(config, gateway_ctxs));
+    app_state.xdp.apply(&app_state.config.load());
 
     // Create services, each with its own ArcSwap reference
     {

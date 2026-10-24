@@ -35,13 +35,12 @@ upstreams {
             }
         ]
 
-        # Planned
-        security {
-            cert        = "/etc/certs/public.pem"
-            key         = "/etc/certs/private.key"
-            client_ca   = "/etc/certs/ca.pem"
-            client_auth = "optional"
-            versions    = ["TLS1.2", "TLS1.3"]
+        # TLS towards the servers (see Upstream TLS)
+        tls {
+            sni  = "api.internal"
+            ca   = "/etc/ophan/certs/internal-ca.pem"
+            cert = "/etc/ophan/certs/gateway.pem"     # client certificate (mTLS)
+            key  = "/etc/ophan/certs/gateway-key.pem"
         }
 
         # Planned
@@ -110,6 +109,43 @@ upstream "example" {
     static_servers = ["localhost:4040"]
 }
 ```
+
+## Upstream TLS
+
+A server address with `https://` is reached over TLS, verified against the system trust
+store with its host name. The `tls` block turns TLS on for every server of the upstream and
+configures it:
+
+```hcl
+upstream "payments" {
+    static_servers = ["10.0.0.5:8443", "10.0.0.6:8443"]
+
+    tls {
+        sni      = "payments.internal"                 # name sent in SNI and verified
+        ca       = "/etc/ophan/certs/internal-ca.pem"  # trust this CA instead of the system store
+        cert     = "/etc/ophan/certs/gateway.pem"      # client certificate (mTLS)
+        key      = "/etc/ophan/certs/gateway-key.pem"
+        versions = ["TLS1.2", "TLS1.3"]                # ["TLS1.3"] requires TLS 1.3
+        verify   = true                                # false: no certificate check (testing only)
+    }
+}
+```
+
+| Property   | Type      | Default                  | Description                                                    |
+| ---------- | --------- | ------------------------ | -------------------------------------------------------------- |
+| `sni`      | `String`  | Host of each address     | Server name sent in SNI and checked against the certificate    |
+| `ca`       | `String`  | System trust store       | PEM bundle of the CAs that sign the server certificates        |
+| `cert`     | `String`  | —                        | Client certificate chain presented to the servers (mTLS)       |
+| `key`      | `String`  | —                        | Private key of `cert`; `cert` and `key` go together            |
+| `versions` | `Array`   | `["TLS1.2", "TLS1.3"]`   | Lowest allowed version                                         |
+| `verify`   | `Boolean` | `true`                   | Verify the certificate chain and the server name               |
+
+- Servers given by IP need `sni` (the name in their certificate) unless `verify = false`.
+- The files are loaded and checked when the configuration is loaded, also by `ophan -t`: an
+  unreadable file, a malformed PEM or a key that does not belong to `cert` rejects it.
+- A reload (`SIGHUP`) picks up renewed files even under the same name, without a new process.
+- Health checks of TLS servers only check that the port accepts connections.
+- `verify = false` logs a warning; use it only against test servers.
 
 ## Circuit Breaking <span class="status-badge badge-planned">Planned</span>
 

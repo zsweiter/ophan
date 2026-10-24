@@ -54,28 +54,43 @@ pub fn derive_parser(input: TokenStream) -> TokenStream {
             subcommand_type = Some(sub_ty);
             struct_fields.push(quote! { #field_name: sub_cmd });
         } else {
-            decls.push(quote! { let mut #field_name = None; });
+            let switch = is_bool(field_type);
+
+            if switch {
+                decls.push(quote! { let mut #field_name = false; });
+            } else {
+                decls.push(quote! { let mut #field_name = None; });
+            }
 
             let long = flag.unwrap_or_else(|| format!("--{}", field_name.to_string().replace('_', "-")));
             let short_pat = short.as_ref().map(|s| format!("-{s}"));
+            let value_label = if switch { "" } else { " <VAL>" };
 
             let mut pats = vec![quote! { #long }];
-            let mut label = format!("{long} <VAL>");
+            let mut label = format!("{long}{value_label}");
             if let Some(s) = &short_pat {
                 pats.push(quote! { #s });
-                label = format!("{s}, {long} <VAL>");
+                label = format!("{s}, {long}{value_label}");
             }
 
             help_entries.push(quote! {
                 println!("  {:<28} {}", #label, #help);
             });
 
-            arms.push(quote! {
-                #(#pats)|* => {
-                    let val = iter.next().ok_or_else(|| format!("Option '{}' requires a value", arg))?;
-                    #field_name = Some(val.clone());
-                }
-            });
+            if switch {
+                arms.push(quote! {
+                    #(#pats)|* => {
+                        #field_name = true;
+                    }
+                });
+            } else {
+                arms.push(quote! {
+                    #(#pats)|* => {
+                        let val = iter.next().ok_or_else(|| format!("Option '{}' requires a value", arg))?;
+                        #field_name = Some(val.clone());
+                    }
+                });
+            }
 
             struct_fields.push(quote! { #field_name });
         }
@@ -275,4 +290,8 @@ fn option_inner(ty: &Type) -> Option<Type> {
         }
     }
     None
+}
+
+fn is_bool(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.is_ident("bool"))
 }
