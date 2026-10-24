@@ -1,15 +1,15 @@
 # ═══════════════════════════════════════════════════════════════
 # Ophan API Gateway — Container Image → GitHub Packages (GHCR)
 #
-# push (main/develop/tags): build multi-arch image and push to ghcr.io
-# pull_request:             build only (no push), validates the Dockerfile
+# push of a release tag (vX.Y.Z): build the multi-arch image and push it to ghcr.io
+# Tags: X.Y.Z, X.Y, sha-<commit>, and latest for stable releases (no pre-release suffix)
+# workflow_dispatch: run it manually on a tag ref
 # ═══════════════════════════════════════════════════════════════
 
 name: Deploy Docker Image to GitHub Packages
 
 on:
     push:
-        branches: [main]
         tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
     workflow_dispatch:
 
@@ -49,11 +49,9 @@ jobs:
               with:
                   images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
                   tags: |
-                      type=ref,event=branch
                       type=semver,pattern={{version}}
                       type=semver,pattern={{major}}.{{minor}}
                       type=sha
-                      type=raw,value=latest,enable={{is_default_branch}}
 
             - name: Build and push
               uses: docker/build-push-action@v6
