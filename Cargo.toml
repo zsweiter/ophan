@@ -88,6 +88,7 @@ tempfile = "3"
 # pingora-core 0.9.0 with the pooled stream reuse fix (see vendor/pingora-core/UPSTREAM_PR.md).
 [patch.crates-io]
 pingora-core = { path = "vendor/pingora-core" }
+pingora-runtime = { path = "vendor/pingora-runtime" }
 
 [profile.dev]
 debug = 1

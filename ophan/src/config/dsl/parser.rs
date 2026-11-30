@@ -319,11 +319,26 @@ fn parse_raw_trusted_proxies(pair: pest::iterators::Pair<Rule>) -> Result<RawTru
             Rule::trusted_allowed_ips => trusted.allowed_ips = extract_raw_array(entry.into_inner().next().unwrap()),
             Rule::real_ip_header => trusted.real_ip_header = Some(extract_str(entry.into_inner().next().unwrap())),
             Rule::trusted_on_untrusted => trusted.on_untrusted = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::trusted_require_header => trusted.require_header = Some(parse_raw_required_header(entry)?),
             _ => return Err(entry.error(format!("unexpected field '{}' in trusted_proxies", entry.as_str()))),
         }
     }
 
     Ok(trusted)
+}
+
+fn parse_raw_required_header(pair: pest::iterators::Pair<Rule>) -> Result<RawRequiredHeader, ConfigError> {
+    let mut required = RawRequiredHeader::default();
+
+    for entry in pair.into_inner() {
+        match entry.as_rule() {
+            Rule::require_header_name => required.name = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::require_header_value => required.value = Some(extract_str(entry.into_inner().next().unwrap())),
+            _ => return Err(entry.error(format!("unexpected field '{}' in require_header", entry.as_str()))),
+        }
+    }
+
+    Ok(required)
 }
 
 fn parse_raw_net_policy(pair: pest::iterators::Pair<Rule>) -> Result<RawNetworkPolicy, ConfigError> {

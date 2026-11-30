@@ -79,6 +79,12 @@ listeners {
             ]
             real_ip_header = "CF-Connecting-IP"
             on_untrusted   = "degrade"   # degrade | reject
+
+            # Optional: trust the edge only on requests carrying this exact header
+            require_header {
+                name  = "X-Origin-Secret"
+                value = "change-me"
+            }
         }
 
         # Optional (planed)

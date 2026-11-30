@@ -85,9 +85,13 @@ firewall_deny  = { "deny" ~ "=" ~ array }
 firewall_iface = { "iface" ~ "=" ~ (array | string) }
 
 trusted_proxies_block = { "trusted_proxies" ~ "{" ~ trusted_proxies_entry* ~ "}" }
-trusted_proxies_entry = _{ trusted_allowed_ips | real_ip_header | trusted_on_untrusted }
+trusted_proxies_entry = _{ trusted_allowed_ips | real_ip_header | trusted_on_untrusted | trusted_require_header }
 trusted_allowed_ips   = { "allowed_ips" ~ "=" ~ array }
 trusted_on_untrusted  = { "on_untrusted" ~ "=" ~ string }
+trusted_require_header = { "require_header" ~ "{" ~ require_header_entry* ~ "}" }
+require_header_entry   = _{ require_header_name | require_header_value }
+require_header_name    = { "name" ~ "=" ~ string }
+require_header_value   = { "value" ~ "=" ~ string }
 
 ssl_block = { ("ssl" | "tls") ~ "{" ~ ssl_entry* ~ "}" }
 ssl_entry = _{ ssl_cert | ssl_key | ssl_client_ca | ssl_versions | ssl_client_auth | ssl_ciphers }

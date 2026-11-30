@@ -24,7 +24,7 @@ use ophan_sec::l7::WafConfig;
 use ophan_sec::l7::WafMode;
 // use ophan_sec::config::{WafAction, WafCondition, WafConfig, WafMode, WafPhase, WafRule};
 use ophan_sec::l4::{ListenerFirewall, XdpPortRules};
-use ophan_sec::{OnUntrusted, TrustedProxies};
+use ophan_sec::{OnUntrusted, RequiredHeader, TrustedProxies};
 use ophan_static::FsFlags;
 
 use crate::balancer::BalanceStrategy;
@@ -1687,6 +1687,8 @@ fn compile_trusted_proxies(
         },
     };
 
+    let required_header = raw.require_header.as_ref().and_then(|required| compile_required_header(name, required, errors));
+
     let on_untrusted = match raw.on_untrusted.map(OnUntrusted::try_from) {
         None => OnUntrusted::default(),
         Some(Ok(mode)) => mode,
@@ -1718,9 +1720,56 @@ fn compile_trusted_proxies(
                 "listener '{name}': on_untrusted = \"reject\" needs allowed_ips, otherwise every connection is rejected"
             )));
         }
+        if allowed_ips.is_empty() && raw.require_header.is_some() {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': trusted_proxies.require_header needs allowed_ips, it is only checked on requests from those proxies"
+            )));
+        }
     }
 
-    Some(Arc::new(TrustedProxies::new(&allowed_ips, real_ip_header, on_untrusted)))
+    let trusted_proxies = TrustedProxies::new(&allowed_ips, real_ip_header, on_untrusted);
+
+    Some(Arc::new(match required_header {
+        Some(required) => trusted_proxies.with_required_header(required),
+        None => trusted_proxies,
+    }))
+}
+
+fn compile_required_header(name: &str, raw: &RawRequiredHeader, errors: &mut Vec<CompileError>) -> Option<RequiredHeader> {
+    let header = match raw.name.map(HeaderName::from_str) {
+        Some(Ok(header)) => Some(header),
+        Some(Err(_)) => {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': invalid trusted_proxies.require_header name '{}'",
+                raw.name.unwrap_or_default()
+            )));
+            None
+        },
+        None => {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': trusted_proxies.require_header needs a name"
+            )));
+            None
+        },
+    };
+
+    let value = match raw.value.map(HeaderValue::from_str) {
+        Some(Ok(value)) if !value.is_empty() => Some(value),
+        Some(_) => {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': trusted_proxies.require_header value must be a non-empty, valid header value"
+            )));
+            None
+        },
+        None => {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': trusted_proxies.require_header needs a value"
+            )));
+            None
+        },
+    };
+
+    Some(RequiredHeader::new(header?, value?))
 }
 
 /// Maps the deprecated `network_policy` block onto `firewall` and `trusted_proxies`.
@@ -1735,6 +1784,7 @@ fn legacy_listener_access<'a>(policy: &RawNetworkPolicy<'a>) -> (Option<RawFirew
         allowed_ips: proxies.clone(),
         real_ip_header: Some(policy.real_ip_header.unwrap_or("X-Forwarded-For")),
         on_untrusted: policy.policy.map(|mode| if mode.eq_ignore_ascii_case("deny") { "reject" } else { mode }),
+        require_header: None,
     });
 
     (firewall, trusted)
@@ -2173,6 +2223,73 @@ mod tests {
         assert!(trusted.is_trusted("173.245.48.9".parse().unwrap()));
         assert_eq!(trusted.on_untrusted(), OnUntrusted::Reject);
         assert_eq!(trusted.real_ip_header().unwrap(), "cf-connecting-ip");
+    }
+
+    #[test]
+    fn trusted_proxies_require_header() {
+        let (listener, errors) = listener_from(
+            r#"listener "origin" {
+                address = "0.0.0.0:8080"
+                trusted_proxies {
+                    allowed_ips = ["147.243.0.0/16"]
+                    real_ip_header = "X-Forwarded-For"
+                    on_untrusted = "reject"
+                    require_header { name = "X-Azure-FDID" value = "my-profile-id" }
+                }
+            }"#,
+        );
+
+        assert!(errors.is_empty(), "{:?}", fatal(&errors));
+        let trusted = listener.unwrap().trusted_proxies.clone().unwrap();
+        assert_eq!(trusted.required_header().unwrap().name(), "x-azure-fdid");
+
+        let mut headers = http::HeaderMap::new();
+        let edge = Some("147.243.1.1".parse().unwrap());
+        assert!(!trusted.trusts(edge, &headers));
+        headers.insert("x-azure-fdid", HeaderValue::from_static("my-profile-id"));
+        assert!(trusted.trusts(edge, &headers));
+    }
+
+    #[test]
+    fn require_header_needs_name_value_and_allowed_ips() {
+        let (_, errors) = listener_from(
+            r#"listener "l" { address = "0.0.0.0:8080" trusted_proxies { require_header { name = "X-Origin-Secret" } } }"#,
+        );
+        let errors = fatal(&errors);
+        assert!(
+            errors.iter().any(|e| e.contains("require_header needs a value")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("require_header needs allowed_ips")),
+            "{errors:?}"
+        );
+
+        let (_, errors) = listener_from(
+            r#"listener "l" { address = "0.0.0.0:8080" trusted_proxies { allowed_ips = ["10.0.0.0/8"] require_header { name = "bad header" value = "x" } } }"#,
+        );
+        assert!(fatal(&errors).iter().any(|e| e.contains("invalid trusted_proxies.require_header name")));
+
+        let (_, errors) = listener_from(
+            r#"listener "l" { address = "0.0.0.0:8080" trusted_proxies { allowed_ips = ["10.0.0.0/8"] require_header { name = "X-Origin-Secret" value = "" } } }"#,
+        );
+        assert!(fatal(&errors).iter().any(|e| e.contains("non-empty")));
+    }
+
+    #[test]
+    fn unix_socket_accepts_require_header() {
+        let (listener, errors) = listener_from(
+            r#"listener "l" {
+                address = "unix:/run/ophan/edge.sock"
+                trusted_proxies {
+                    real_ip_header = "X-Forwarded-For"
+                    require_header { name = "X-Origin-Secret" value = "s3cret" }
+                }
+            }"#,
+        );
+
+        assert!(errors.is_empty(), "{:?}", fatal(&errors));
+        assert!(listener.unwrap().trusted_proxies.as_ref().unwrap().required_header().is_some());
     }
 
     #[test]

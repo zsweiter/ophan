@@ -83,6 +83,12 @@ listener "public-https" {
         allowed_ips    = ["173.245.48.0/20"]
         real_ip_header = "CF-Connecting-IP"
         on_untrusted   = "degrade"
+
+        # optional: trust the edge only on requests carrying this header
+        require_header {
+            name  = "X-Origin-Secret"
+            value = "change-me"
+        }
     }
 
     limits {

@@ -45,9 +45,9 @@ impl ListenerRuntime {
         }
     }
 
-    /// Whether the peer may supply forwarding headers.
-    pub fn trusts(&self, peer: Option<IpAddr>) -> bool {
-        self.trusted_proxies.as_ref().is_some_and(|tp| tp.trusts(peer))
+    /// Whether the request comes from a trusted proxy, which may supply forwarding headers.
+    pub fn trusts(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
+        self.trusted_proxies.as_ref().is_some_and(|tp| tp.trusts(peer, headers))
     }
 
     /// Scheme the client used: TLS on this listener, or `X-Forwarded-Proto` from a trusted proxy.

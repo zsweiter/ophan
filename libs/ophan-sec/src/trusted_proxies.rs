@@ -32,17 +32,54 @@ pub enum ClientAddress {
     Resolved(IpAddr),
     /// A Unix socket listener received a request without a usable `real_ip_header`.
     MissingHeader,
+    /// The request did not come from a trusted proxy and `on_untrusted = reject`, or it came
+    /// through a Unix socket without the required header.
+    Rejected,
+}
+
+/// Header every request from a trusted proxy must carry with exactly this value, such as the
+/// `X-Azure-FDID` of an Azure Front Door profile or a secret the CDN adds to origin requests.
+#[derive(Debug, Clone)]
+pub struct RequiredHeader {
+    name: HeaderName,
+    value: HeaderValue,
+}
+
+impl RequiredHeader {
+    pub fn new(name: HeaderName, value: HeaderValue) -> Self {
+        Self { name, value }
+    }
+
+    pub fn name(&self) -> &HeaderName {
+        &self.name
+    }
+
+    /// The header must appear once, with the expected value, compared in constant time.
+    fn matches(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all(&self.name).iter();
+
+        match (values.next(), values.next()) {
+            (Some(value), None) => constant_time_eq(value.as_bytes(), self.value.as_bytes()),
+            _ => false,
+        }
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).fold(0u8, |diff, (l, r)| diff | (l ^ r)) == 0
 }
 
 /// Original client address behind edge proxies (Cloudflare, a load balancer, cloudflared).
 ///
 /// `real_ip_header` is only read from peers in `allowed_ips`. On a Unix socket there is no
-/// peer address, so the header is the only source and is always trusted.
+/// peer address, so the header is the only source and is always trusted. With a
+/// `required_header`, a peer is trusted only on requests that also carry that header.
 #[derive(Debug, Clone)]
 pub struct TrustedProxies {
     allowed_ips: Option<IpSet>,
     real_ip_header: Option<HeaderName>,
     on_untrusted: OnUntrusted,
+    required_header: Option<RequiredHeader>,
 }
 
 impl TrustedProxies {
@@ -55,7 +92,21 @@ impl TrustedProxies {
             builder.build()
         });
 
-        Self { allowed_ips, real_ip_header, on_untrusted }
+        Self {
+            allowed_ips,
+            real_ip_header,
+            on_untrusted,
+            required_header: None,
+        }
+    }
+
+    pub fn with_required_header(mut self, required_header: RequiredHeader) -> Self {
+        self.required_header = Some(required_header);
+        self
+    }
+
+    pub fn required_header(&self) -> Option<&RequiredHeader> {
+        self.required_header.as_ref()
     }
 
     pub fn real_ip_header(&self) -> Option<&HeaderName> {
@@ -77,11 +128,13 @@ impl TrustedProxies {
         self.on_untrusted == OnUntrusted::Degrade || self.is_trusted(peer)
     }
 
-    /// Whether `peer` may supply forwarding headers. `None` is a Unix socket peer, which
-    /// is always trusted: the header is the only source of the client address.
+    /// Whether the request comes from a trusted proxy, which may supply forwarding headers.
+    /// `None` is a Unix socket peer, trusted by address: the header is the only source of the
+    /// client address. With a `required_header`, the request must also carry it.
     #[inline]
-    pub fn trusts(&self, peer: Option<IpAddr>) -> bool {
+    pub fn trusts(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
         peer.is_none_or(|ip| self.is_trusted(ip.to_canonical()))
+            && self.required_header.as_ref().is_none_or(|required| required.matches(headers))
     }
 
     /// Scheme the client used according to `X-Forwarded-Proto`, read only from a trusted peer.
@@ -89,7 +142,7 @@ impl TrustedProxies {
     /// The last value is the one the closest proxy wrote; anything other than exactly `http`
     /// or `https` is ignored.
     pub fn forwarded_scheme(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<&'static str> {
-        if !self.trusts(peer) {
+        if !self.trusts(peer, headers) {
             return None;
         }
 
@@ -108,15 +161,23 @@ impl TrustedProxies {
     /// Resolves the client address of a connection that passed [`Self::admits`].
     /// `peer` is `None` on Unix socket listeners.
     pub fn resolve(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> ClientAddress {
+        let trusted = self.trusts(peer, headers);
+
         let Some(peer) = peer.map(|ip| ip.to_canonical()) else {
+            if !trusted {
+                return ClientAddress::Rejected;
+            }
             return match self.header_ip(headers) {
                 Some(ip) => ClientAddress::Resolved(ip),
                 None => ClientAddress::MissingHeader,
             };
         };
 
-        if !self.is_trusted(peer) {
-            return ClientAddress::Resolved(peer);
+        if !trusted {
+            return match self.on_untrusted {
+                OnUntrusted::Degrade => ClientAddress::Resolved(peer),
+                OnUntrusted::Reject => ClientAddress::Rejected,
+            };
         }
 
         ClientAddress::Resolved(self.header_ip(headers).unwrap_or(peer))
@@ -320,6 +381,99 @@ mod tests {
             tp.resolve(None, &headers(&HeaderName::from_static("cf-connecting-ip"), "not-an-ip")),
             ClientAddress::MissingHeader
         );
+    }
+
+    fn front_door(mode: OnUntrusted) -> TrustedProxies {
+        TrustedProxies::new(&nets(&["147.243.0.0/16"]), Some(header::X_FORWARDED_FOR), mode).with_required_header(
+            RequiredHeader::new(
+                HeaderName::from_static("x-azure-fdid"),
+                HeaderValue::from_static("my-profile-id"),
+            ),
+        )
+    }
+
+    fn front_door_request(fdid: Option<&str>, xff: &str) -> HeaderMap {
+        let mut h = headers(&header::X_FORWARDED_FOR, xff);
+        if let Some(fdid) = fdid {
+            h.append(HeaderName::from_static("x-azure-fdid"), HeaderValue::from_str(fdid).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn required_header_must_match_to_trust_the_peer() {
+        let tp = front_door(OnUntrusted::Degrade);
+        let edge = Some(ip("147.243.1.1"));
+
+        assert!(tp.trusts(edge, &front_door_request(Some("my-profile-id"), "198.51.100.7")));
+        assert!(!tp.trusts(edge, &front_door_request(Some("other-profile-id"), "198.51.100.7")));
+        assert!(!tp.trusts(edge, &front_door_request(Some("my-profile-id-x"), "198.51.100.7")));
+        assert!(!tp.trusts(edge, &front_door_request(None, "198.51.100.7")));
+        assert!(!tp.trusts(
+            Some(ip("203.0.113.9")),
+            &front_door_request(Some("my-profile-id"), "198.51.100.7")
+        ));
+    }
+
+    #[test]
+    fn required_header_must_appear_once() {
+        let tp = front_door(OnUntrusted::Degrade);
+        let mut h = front_door_request(Some("my-profile-id"), "198.51.100.7");
+        h.append(
+            HeaderName::from_static("x-azure-fdid"),
+            HeaderValue::from_static("my-profile-id"),
+        );
+
+        assert!(!tp.trusts(Some(ip("147.243.1.1")), &h));
+    }
+
+    #[test]
+    fn wrong_required_header_degrades_to_socket_address() {
+        let tp = front_door(OnUntrusted::Degrade);
+        let edge = Some(ip("147.243.1.1"));
+
+        assert_eq!(
+            tp.resolve(edge, &front_door_request(Some("my-profile-id"), "198.51.100.7")),
+            ClientAddress::Resolved(ip("198.51.100.7"))
+        );
+        assert_eq!(
+            tp.resolve(edge, &front_door_request(Some("other-profile-id"), "198.51.100.7")),
+            ClientAddress::Resolved(ip("147.243.1.1"))
+        );
+
+        let mut h = front_door_request(Some("other-profile-id"), "198.51.100.7");
+        h.insert(header::X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+        assert_eq!(tp.forwarded_scheme(edge, &h), None);
+    }
+
+    #[test]
+    fn wrong_required_header_is_rejected_in_reject_mode() {
+        let tp = front_door(OnUntrusted::Reject);
+
+        assert_eq!(
+            tp.resolve(
+                Some(ip("147.243.1.1")),
+                &front_door_request(Some("other-profile-id"), "198.51.100.7")
+            ),
+            ClientAddress::Rejected
+        );
+        assert_eq!(
+            tp.resolve(Some(ip("147.243.1.1")), &front_door_request(None, "198.51.100.7")),
+            ClientAddress::Rejected
+        );
+    }
+
+    #[test]
+    fn unix_socket_without_required_header_is_rejected() {
+        let tp = TrustedProxies::new(&[], Some(header::X_FORWARDED_FOR), OnUntrusted::Degrade).with_required_header(
+            RequiredHeader::new(HeaderName::from_static("x-origin-secret"), HeaderValue::from_static("s3cret")),
+        );
+        let mut h = headers(&header::X_FORWARDED_FOR, "198.51.100.7");
+
+        assert_eq!(tp.resolve(None, &h), ClientAddress::Rejected);
+
+        h.insert(HeaderName::from_static("x-origin-secret"), HeaderValue::from_static("s3cret"));
+        assert_eq!(tp.resolve(None, &h), ClientAddress::Resolved(ip("198.51.100.7")));
     }
 
     #[test]

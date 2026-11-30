@@ -150,9 +150,15 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
                     "missing or invalid client address header",
                 ));
             },
+            ClientAddress::Rejected => {
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(403),
+                    "request rejected by listener trusted proxies",
+                ));
+            },
         };
         ctx.scheme = listener.client_scheme(tls, peer, headers);
-        ctx.peer_trusted = listener.trusts(peer);
+        ctx.peer_trusted = listener.trusts(peer, headers);
         ctx.peer = peer;
 
         let keepalive = listener.keepalive.map_or(DEFAULT_KEEPALIVE_SECS, |d| d.as_secs());

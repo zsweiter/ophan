@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,18 @@ pub enum BackendAddr {
     Host(HostAddr),
     #[cfg(unix)]
     Uds(Arc<PathBuf>),
+}
+
+/// Identifies the current worker thread in the upstream connection pool key.
+fn worker_group_key() -> u64 {
+    thread_local! {
+        static GROUP_KEY: u64 = {
+            let mut hasher = DefaultHasher::new();
+            std::thread::current().id().hash(&mut hasher);
+            hasher.finish()
+        };
+    }
+    GROUP_KEY.with(|key| *key)
 }
 
 // Backend reprents a Server Backend, like clusters
@@ -137,8 +150,16 @@ impl Backend {
 }
 
 impl Backend {
-    /// Returns the peer to connect to, rebuilding the cached template when it expired.
+    /// Returns the peer to connect to. Its idle connections are reused only by the worker
+    /// thread that opened them.
     pub async fn peer(&self) -> pingora::Result<HttpPeer> {
+        let mut peer = self.template_peer().await?;
+        peer.group_key = worker_group_key();
+        Ok(peer)
+    }
+
+    /// Returns the cached peer template, rebuilding it when it expired.
+    async fn template_peer(&self) -> pingora::Result<HttpPeer> {
         let cached = self.peer_template.load_full();
 
         if let Some(template) = cached.as_ref()
@@ -331,5 +352,19 @@ impl Backend {
 
     pub fn record_failure(&self) {
         self.stats.failed_requests.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_group_key_is_stable_in_a_thread_and_differs_between_threads() {
+        let here = worker_group_key();
+        assert_eq!(here, worker_group_key());
+
+        let other = std::thread::spawn(worker_group_key).join().unwrap();
+        assert_ne!(here, other);
     }
 }

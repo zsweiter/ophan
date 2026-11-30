@@ -112,6 +112,13 @@ pub struct RawTrustedProxies<'a> {
     pub allowed_ips: Vec<&'a str>,
     pub real_ip_header: Option<&'a str>,
     pub on_untrusted: Option<&'a str>,
+    pub require_header: Option<RawRequiredHeader<'a>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawRequiredHeader<'a> {
+    pub name: Option<&'a str>,
+    pub value: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]

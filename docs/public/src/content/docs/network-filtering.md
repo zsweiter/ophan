@@ -196,6 +196,32 @@ first untrusted address is the client. Entries a client adds on the left are ign
 Use `degrade` when the listener is reachable from the internet as well as through the edge;
 use `reject` when only the edge (Cloudflare, a load balancer) should reach it.
 
+### Requiring a header from the edge
+
+CDN egress ranges (CloudFront, Azure Front Door, Fastly, Cloudflare) are shared by every
+customer of the CDN: anyone can create their own distribution pointing at your origin and get
+through `allowed_ips`. `require_header` makes a peer trusted only on requests that also carry a
+header with an exact value, such as the `X-Azure-FDID` of your Front Door profile or a secret
+your CDN adds to every origin request:
+
+```hcl
+trusted_proxies {
+    allowed_ips    = ["147.243.0.0/16"]      # AzureFrontDoor.Backend
+    real_ip_header = "X-Forwarded-For"
+    on_untrusted   = "reject"
+
+    require_header {
+        name  = "X-Azure-FDID"
+        value = "a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1"
+    }
+}
+```
+
+The header must appear exactly once with that value; it is compared in constant time. A
+request that fails the check is handled as one from an untrusted peer: with `reject` it gets
+`403`, with `degrade` its socket address is the client and the forwarding headers are ignored.
+On a Unix socket listener it gets `403`. The header is forwarded to the upstream unchanged.
+
 ### Unix socket listeners
 
 A Unix socket has no peer address. Access is restricted with the socket file mode, and the
@@ -212,7 +238,7 @@ listener "tunnel" {
 }
 ```
 
-A request without a valid `real_ip_header` gets `400`.
+A request without a valid `real_ip_header` gets `400`. `require_header` also applies here.
 
 ### Validation
 
@@ -221,6 +247,8 @@ These configurations are rejected when the configuration is loaded:
 - `real_ip_header` without `allowed_ips` on a TCP listener (the header would never be read);
 - `on_untrusted = "reject"` without `allowed_ips` (every connection would be rejected);
 - `0.0.0.0/0` or `::/0` in `allowed_ips` (anyone could forge the client address);
+- `require_header` without `allowed_ips` on a TCP listener, or without a `name` or a non-empty
+  `value`;
 - a Unix socket listener without `real_ip_header`, or with `firewall` or `allowed_ips`;
 - an `iface` that is not a valid interface name, or two TCP listeners on the same port with a
   different `firewall` when one of them sets `iface`;

@@ -4,4 +4,4 @@ pub mod l4;
 pub mod l7;
 mod trusted_proxies;
 
-pub use trusted_proxies::{ClientAddress, OnUntrusted, TrustedProxies};
+pub use trusted_proxies::{ClientAddress, OnUntrusted, RequiredHeader, TrustedProxies};

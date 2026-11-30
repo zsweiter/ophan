@@ -204,6 +204,7 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
     ) {
+        let mut spawner = ConnectionSpawner::new();
         // the accept loop, until the system is shutting down
         loop {
             let new_io = tokio::select! { // TODO: consider biased for perf reason?
@@ -229,7 +230,7 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                 Ok(io) => {
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
-                    current_handle().spawn(async move {
+                    spawner.next_handle().spawn(async move {
                         let peer_addr = io.peer_addr();
                         match timeout(Duration::from_secs(60), io.handshake()).await {
                             Ok(handshake) => {
@@ -271,6 +272,32 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
         }
 
         stack.cleanup();
+    }
+}
+
+/// Picks the runtime thread that serves each accepted connection. Under a `NoSteal` runtime the
+/// threads are taken in turn, starting at a random one.
+struct ConnectionSpawner {
+    handles: Option<Box<[tokio::runtime::Handle]>>,
+    next: usize,
+}
+
+impl ConnectionSpawner {
+    fn new() -> Self {
+        let handles = pingora_runtime::current_handles().filter(|handles| !handles.is_empty());
+        let next = handles
+            .as_ref()
+            .map_or(0, |handles| rand::random::<usize>() % handles.len());
+        ConnectionSpawner { handles, next }
+    }
+
+    fn next_handle(&mut self) -> tokio::runtime::Handle {
+        let Some(handles) = &self.handles else {
+            return current_handle();
+        };
+        let handle = handles[self.next].clone();
+        self.next = (self.next + 1) % handles.len();
+        handle
     }
 }
 

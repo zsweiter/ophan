@@ -159,6 +159,7 @@ listeners {
             allowed_ips    = ["173.245.48.0/20"]
             real_ip_header = "CF-Connecting-IP"
             on_untrusted   = "degrade"           # degrade | reject
+            require_header { name = "X-Origin-Secret" value = "change-me" }   # optional
         }
 
         limits {      # planned
