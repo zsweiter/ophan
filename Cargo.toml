@@ -25,7 +25,7 @@ ophan-static = { path = "./libs/ophan-static" }
 ophan-sec = { path = "./libs/ophan-sec" }
 ophan-router = { path = "./libs/ophan-router" }
 
-pingora = { version = "0.9", default-features = false }
+pingora = { version = "0.9.1", default-features = false }
 prometheus = { version = "0.14", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
@@ -85,7 +85,7 @@ rayon = "1.12.0"
 
 tempfile = "3"
 
-# pingora-core 0.9.0 with the pooled stream reuse fix (see vendor/pingora-core/UPSTREAM_PR.md).
+# pingora-core and pingora-runtime 0.9.1 with the patches described in vendor/pingora-core/UPSTREAM_PR.md.
 [patch.crates-io]
 pingora-core = { path = "vendor/pingora-core" }
 pingora-runtime = { path = "vendor/pingora-runtime" }

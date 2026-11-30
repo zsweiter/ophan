@@ -56,3 +56,6 @@ node_modules/
 packaging/deb/ophan.service
 
 UPSTREAM_PR.md
+
+# Local feature planning document
+/NEW_FEATURES.md
