@@ -21,31 +21,32 @@ pub fn parse_raw_master<'a>(input: &'a str) -> Result<RawMaster<'a>, ConfigError
     let mut inner = master_block.into_inner();
 
     let name = extract_str(inner.next().unwrap());
-    let mut user = "www-data";
-    let mut workers = RawWorkers::Count(1);
-
-    #[cfg(unix)]
-    let mut pid = "/var/run/ophan/ophan.pid";
-    #[cfg(not(unix))]
-    let mut pid = "C:\\ophan-gateway\\ophan.pid";
-
-    #[cfg(unix)]
-    let mut error_log = "/var/log/ophan/error.log";
-    #[cfg(not(unix))]
-    let mut error_log = "C:\\ophan-gateway\\logs\\error.log";
-
-    let mut includes = Vec::new();
-    let mut metrics = None;
+    let mut master = RawMaster {
+        name,
+        user: None,
+        workers: RawWorkers::Count(1),
+        pid: None,
+        max_open_files: None,
+        includes: Vec::new(),
+        log: None,
+        admin: None,
+        shutdown: None,
+        reload: None,
+        tracing: None,
+    };
 
     for entry in inner {
         match entry.as_rule() {
-            Rule::master_user => {
-                user = extract_str(entry.into_inner().next().unwrap());
+            Rule::master_user => master.user = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::master_max_open_files => {
+                let value = entry.clone().into_inner().next().unwrap();
+                master.max_open_files =
+                    Some(value.as_str().parse().map_err(|_| entry.error("max_open_files must be a whole number"))?);
             },
             Rule::master_workers => {
                 let val = entry.into_inner().next().unwrap();
                 let s = extract_str(val);
-                workers = if s == "auto" {
+                master.workers = if s == "auto" {
                     RawWorkers::Auto
                 } else {
                     let count: usize = s.parse().map_err(|_| {
@@ -57,42 +58,228 @@ pub fn parse_raw_master<'a>(input: &'a str) -> Result<RawMaster<'a>, ConfigError
                     RawWorkers::Count(count)
                 };
             },
-            Rule::master_pid => {
-                pid = extract_str(entry.into_inner().next().unwrap());
-            },
+            Rule::master_pid => master.pid = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::master_includes => master.includes.push(extract_str(entry.into_inner().next().unwrap())),
             Rule::master_error_log => {
-                error_log = extract_str(entry.into_inner().next().unwrap());
-            },
-            Rule::master_includes => {
-                includes.push(extract_str(entry.into_inner().next().unwrap()));
+                return Err(entry.error("'error_log' was removed: use `logging { output = \"/path/to/error.log\" }`"));
             },
             Rule::metrics_block => {
-                if metrics.is_some() {
-                    return Err(entry.error("duplicate 'metrics' block in master block"));
+                return Err(
+                    entry.error("the 'metrics' block was removed: use `admin { listen = \"...\"  metrics = \"/metrics\" }`")
+                );
+            },
+            Rule::log_block => {
+                if master.log.is_some() {
+                    return Err(entry.error("duplicate 'logging' block in master block"));
                 }
-                metrics = Some(parse_raw_metrics(entry)?);
+                master.log = Some(parse_raw_log(entry)?);
+            },
+            Rule::admin_block => {
+                if master.admin.is_some() {
+                    return Err(entry.error("duplicate 'admin' block in master block"));
+                }
+                master.admin = Some(parse_raw_admin(entry)?);
+            },
+            Rule::shutdown_block => {
+                if master.shutdown.is_some() {
+                    return Err(entry.error("duplicate 'shutdown' block in master block"));
+                }
+                master.shutdown = Some(parse_raw_shutdown(entry)?);
+            },
+            Rule::reload_block => {
+                if master.reload.is_some() {
+                    return Err(entry.error("duplicate 'reload' block in master block"));
+                }
+                master.reload = Some(parse_raw_reload(entry)?);
+            },
+            Rule::tracing_block => {
+                if master.tracing.is_some() {
+                    return Err(entry.error("duplicate 'tracing' block in master block"));
+                }
+                master.tracing = Some(parse_raw_tracing(entry)?);
             },
             Rule::EOI => {},
             _ => return Err(entry.error(format!("unexpected field '{}' in master block", entry.as_str()))),
         }
     }
 
-    Ok(RawMaster { name, user, workers, pid, error_log, includes, metrics })
+    Ok(master)
 }
 
-fn parse_raw_metrics(pair: pest::iterators::Pair<Rule>) -> Result<RawMetrics, ConfigError> {
-    let mut listen = None;
-    let mut path = None;
+fn parse_raw_log(pair: pest::iterators::Pair<Rule>) -> Result<RawLog, ConfigError> {
+    let mut log = RawLog::default();
 
     for entry in pair.into_inner() {
         match entry.as_rule() {
-            Rule::metrics_listen => listen = Some(extract_str(entry.into_inner().next().unwrap())),
-            Rule::metrics_path => path = Some(extract_str(entry.into_inner().next().unwrap())),
-            _ => return Err(entry.error(format!("unexpected field '{}' in metrics block", entry.as_str()))),
+            Rule::log_format => log.format = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::log_level => log.level = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::log_output => log.output = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::access_log_block => {
+                let mut access = RawAccessLog::default();
+                for field in entry.into_inner() {
+                    match field.as_rule() {
+                        Rule::access_log_enabled => {
+                            access.enabled = Some(field.into_inner().next().unwrap().as_str() == "true");
+                        },
+                        Rule::access_log_output => access.output = Some(extract_str(field.into_inner().next().unwrap())),
+                        _ => return Err(field.error(format!("unexpected field '{}' in access_log", field.as_str()))),
+                    }
+                }
+                log.access_log = Some(access);
+            },
+            _ => return Err(entry.error(format!("unexpected field '{}' in logging block", entry.as_str()))),
         }
     }
 
-    Ok(RawMetrics { listen, path })
+    Ok(log)
+}
+
+fn parse_raw_admin_endpoint(pair: pest::iterators::Pair<'_, Rule>) -> RawAdminEndpoint<'_> {
+    let value = pair.into_inner().next().unwrap();
+    match value.as_rule() {
+        Rule::boolean => RawAdminEndpoint::Enabled(value.as_str() == "true"),
+        _ => RawAdminEndpoint::Path(extract_str(value)),
+    }
+}
+
+fn parse_raw_admin(pair: pest::iterators::Pair<Rule>) -> Result<RawAdmin, ConfigError> {
+    let mut admin = RawAdmin::default();
+
+    for entry in pair.into_inner() {
+        match entry.as_rule() {
+            Rule::admin_listen => admin.listen = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::admin_metrics => admin.metrics = Some(parse_raw_admin_endpoint(entry)),
+            Rule::admin_health => admin.health = Some(parse_raw_admin_endpoint(entry)),
+            _ => return Err(entry.error(format!("unexpected field '{}' in admin block", entry.as_str()))),
+        }
+    }
+
+    Ok(admin)
+}
+
+fn parse_duration_pair(pair: pest::iterators::Pair<'_, Rule>) -> Result<Duration, ConfigError> {
+    parse_duration_millis(extract_str(pair.clone()))
+        .map(Duration::from_millis)
+        .map_err(|e| pair.error(e))
+}
+
+fn parse_raw_shutdown(pair: pest::iterators::Pair<Rule>) -> Result<RawShutdown, ConfigError> {
+    let mut shutdown = RawShutdown::default();
+
+    for entry in pair.into_inner() {
+        match entry.as_rule() {
+            Rule::shutdown_drain_delay => shutdown.drain_delay = Some(parse_duration_pair(entry.into_inner().next().unwrap())?),
+            Rule::shutdown_timeout => shutdown.timeout = Some(parse_duration_pair(entry.into_inner().next().unwrap())?),
+            _ => return Err(entry.error(format!("unexpected field '{}' in shutdown block", entry.as_str()))),
+        }
+    }
+
+    Ok(shutdown)
+}
+
+fn parse_raw_reload(pair: pest::iterators::Pair<Rule>) -> Result<RawReload, ConfigError> {
+    let mut reload = RawReload::default();
+
+    for entry in pair.into_inner() {
+        match entry.as_rule() {
+            Rule::reload_watch => {
+                let value = entry.into_inner().next().unwrap();
+                reload.watch = Some(match value.as_rule() {
+                    Rule::boolean if value.as_str() == "false" => None,
+                    Rule::boolean => return Err(value.error("reload: 'watch' takes an interval such as \"10s\" or false")),
+                    _ => Some(parse_duration_pair(value)?),
+                });
+            },
+            _ => return Err(entry.error(format!("unexpected field '{}' in reload block", entry.as_str()))),
+        }
+    }
+
+    Ok(reload)
+}
+
+fn parse_raw_tracing(pair: pest::iterators::Pair<Rule>) -> Result<RawTracing, ConfigError> {
+    let mut tracing = RawTracing::default();
+
+    for entry in pair.into_inner() {
+        match entry.as_rule() {
+            Rule::tracing_propagate => tracing.propagate = Some(extract_raw_array(entry.into_inner().next().unwrap())),
+            Rule::otlp_block => {
+                let mut otlp = RawOtlp::default();
+                for field in entry.into_inner() {
+                    match field.as_rule() {
+                        Rule::otlp_endpoint => otlp.endpoint = Some(extract_str(field.into_inner().next().unwrap())),
+                        Rule::otlp_sample => {
+                            let value = field.into_inner().next().unwrap();
+                            otlp.sample = Some(
+                                value
+                                    .as_str()
+                                    .parse()
+                                    .map_err(|_| value.error(format!("otlp: invalid sample '{}'", value.as_str())))?,
+                            );
+                        },
+                        _ => return Err(field.error(format!("unexpected field '{}' in otlp block", field.as_str()))),
+                    }
+                }
+                tracing.otlp = Some(otlp);
+            },
+            _ => return Err(entry.error(format!("unexpected field '{}' in tracing block", entry.as_str()))),
+        }
+    }
+
+    Ok(tracing)
+}
+
+fn parse_raw_discovery(pair: pest::iterators::Pair<Rule>) -> Result<RawDiscovery, ConfigError> {
+    let mut discovery = RawDiscovery::default();
+
+    for entry in pair.into_inner() {
+        match entry.as_rule() {
+            Rule::discovery_driver => discovery.driver = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::discovery_dns => discovery.dns = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::discovery_refresh_interval => {
+                discovery.refresh_interval = Some(parse_duration_pair(entry.into_inner().next().unwrap())?)
+            },
+            _ => return Err(entry.error(format!("unexpected field '{}' in discovery block", entry.as_str()))),
+        }
+    }
+
+    Ok(discovery)
+}
+
+fn parse_number_pair<T: std::str::FromStr>(pair: pest::iterators::Pair<'_, Rule>) -> Result<T, ConfigError> {
+    pair.as_str()
+        .parse()
+        .map_err(|_| pair.error(format!("'{}' is not a valid number here", pair.as_str())))
+}
+
+fn parse_raw_circuit_breaker(pair: pest::iterators::Pair<Rule>) -> Result<RawCircuitBreaker, ConfigError> {
+    let mut breaker = RawCircuitBreaker::default();
+
+    for entry in pair.into_inner() {
+        let rule = entry.as_rule();
+        let value = entry.clone().into_inner().next().unwrap();
+        match rule {
+            Rule::cb_consecutive_failures => breaker.consecutive_failures = Some(parse_number_pair(value)?),
+            Rule::cb_ejection_time => breaker.ejection_time = Some(parse_duration_pair(value)?),
+            Rule::cb_max_ejection_time => breaker.max_ejection_time = Some(parse_duration_pair(value)?),
+            Rule::cb_max_ejection_percent => breaker.max_ejection_percent = Some(parse_number_pair(value)?),
+            Rule::cb_max_requests => breaker.max_requests = Some(parse_number_pair(value)?),
+            Rule::cb_failure_statuses => {
+                let mut statuses = Vec::new();
+                for item in value.into_inner() {
+                    let number = item.into_inner().next().filter(|v| v.as_rule() == Rule::number);
+                    let Some(number) = number else {
+                        return Err(entry.error("failure_statuses must be a list of status codes".to_string()));
+                    };
+                    statuses.push(parse_number_pair(number)?);
+                }
+                breaker.failure_statuses = Some(statuses);
+            },
+            _ => return Err(entry.error(format!("unexpected field '{}' in circuit_breaker block", entry.as_str()))),
+        }
+    }
+
+    Ok(breaker)
 }
 
 pub fn parse_raw_gateway<'a>(input: &'a str) -> Result<RawGateway<'a>, ConfigError> {
@@ -249,6 +436,7 @@ fn parse_raw_ssl(pair: pest::iterators::Pair<Rule>) -> Result<RawTls, ConfigErro
 fn parse_raw_listener_limits(pair: pest::iterators::Pair<Rule>) -> RawListenerLimits {
     let mut connections = None;
     let mut request_size = None;
+    let mut header_size = None;
 
     for entry in pair.into_inner() {
         match entry.as_rule() {
@@ -258,18 +446,23 @@ fn parse_raw_listener_limits(pair: pest::iterators::Pair<Rule>) -> RawListenerLi
             },
             Rule::limits_request_size => {
                 let val = entry.into_inner().next().unwrap();
-                request_size = ByteSize::from_str(val.as_str()).ok();
+                request_size = ByteSize::from_str(extract_str(val)).ok();
+            },
+            Rule::limits_header_size => {
+                let val = entry.into_inner().next().unwrap();
+                header_size = ByteSize::from_str(extract_str(val)).ok();
             },
             _ => {},
         }
     }
 
-    RawListenerLimits { connections, request_size }
+    RawListenerLimits { connections, request_size, header_size }
 }
 
 fn parse_raw_listener_timeouts(pair: pest::iterators::Pair<Rule>) -> RawListenerTimeouts {
     let mut idle = None;
     let mut keepalive = None;
+    let mut header = None;
 
     for entry in pair.into_inner() {
         match entry.as_rule() {
@@ -283,11 +476,16 @@ fn parse_raw_listener_timeouts(pair: pest::iterators::Pair<Rule>) -> RawListener
                 let s = extract_value(val);
                 keepalive = parse_duration_millis(s).ok().map(Duration::from_millis);
             },
+            Rule::listener_timeout_header => {
+                let val = entry.into_inner().next().unwrap();
+                let s = extract_value(val);
+                header = parse_duration_millis(s).ok().map(Duration::from_millis);
+            },
             _ => {},
         }
     }
 
-    RawListenerTimeouts { idle, keepalive }
+    RawListenerTimeouts { idle, keepalive, header }
 }
 
 fn parse_raw_firewall(pair: pest::iterators::Pair<Rule>) -> Result<RawFirewall, ConfigError> {
@@ -333,7 +531,7 @@ fn parse_raw_required_header(pair: pest::iterators::Pair<Rule>) -> Result<RawReq
     for entry in pair.into_inner() {
         match entry.as_rule() {
             Rule::require_header_name => required.name = Some(extract_str(entry.into_inner().next().unwrap())),
-            Rule::require_header_value => required.value = Some(extract_str(entry.into_inner().next().unwrap())),
+            Rule::require_header_value => required.value = Some(parse_raw_secret(entry.into_inner().next().unwrap())?),
             _ => return Err(entry.error(format!("unexpected field '{}' in require_header", entry.as_str()))),
         }
     }
@@ -417,6 +615,8 @@ fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstr
             let mut load_balance = None;
             let mut health_check = None;
             let mut tls = None;
+            let mut discovery = None;
+            let mut circuit_breaker = None;
 
             for body in inner {
                 match body.as_rule() {
@@ -427,11 +627,30 @@ fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstr
                     Rule::load_balance_assignment => {
                         load_balance = Some(extract_str(body.into_inner().next().unwrap()));
                     },
+                    Rule::health_check_block => {
+                        if health_check.is_some() {
+                            return Err(body.error(format!("duplicate 'health_check' block in upstream '{}'", name)));
+                        }
+                        health_check = Some(parse_raw_health_check(body)?);
+                    },
                     Rule::health_check_assignment => {
-                        let obj = body.into_inner().next().unwrap();
-                        health_check = Some(parse_raw_health_check(obj)?);
+                        return Err(
+                            body.error("'health_check' is a block: write health_check { path = \"/health\" interval = \"10s\" }")
+                        );
                     },
                     Rule::upstream_tls_block => tls = Some(parse_raw_upstream_tls(body)),
+                    Rule::discovery_block => {
+                        if discovery.is_some() {
+                            return Err(body.error(format!("duplicate 'discovery' block in upstream '{}'", name)));
+                        }
+                        discovery = Some(parse_raw_discovery(body)?);
+                    },
+                    Rule::circuit_breaker_block => {
+                        if circuit_breaker.is_some() {
+                            return Err(body.error(format!("duplicate 'circuit_breaker' block in upstream '{}'", name)));
+                        }
+                        circuit_breaker = Some(parse_raw_circuit_breaker(body)?);
+                    },
                     Rule::EOI => {},
                     _ => return Err(body.error(format!("unexpected field '{}' in upstream '{}'", body.as_str(), name))),
                 }
@@ -443,8 +662,8 @@ fn parse_raw_upstreams(pair: pest::iterators::Pair<Rule>) -> Result<Vec<RawUpstr
                 balance_strategy: load_balance,
                 health_check,
                 tls,
-                circuit_breaker: None,
-                discovery: None,
+                discovery,
+                circuit_breaker,
                 registry: None,
             });
         }
@@ -528,9 +747,9 @@ fn parse_raw_health_check(pair: pest::iterators::Pair<Rule>) -> Result<RawHealth
     let mut healthy_threshold = None;
 
     for kv in pair.into_inner() {
-        if kv.as_rule() == Rule::inline_kv {
+        if kv.as_rule() == Rule::key_value {
             let mut kv_inner = kv.into_inner();
-            let key = extract_str(kv_inner.next().unwrap());
+            let key = kv_inner.next().unwrap().as_str();
             let val = kv_inner.next().unwrap();
             let value_str = extract_value(val);
             match key {
@@ -658,9 +877,19 @@ fn parse_route_field<'a>(body: pest::iterators::Pair<'a, Rule>, fields: &mut Raw
     match body.as_rule() {
         Rule::backend_assignment => fields.backend = Some(parse_raw_backend(body)?),
         Rule::route_policies_block => fields.policies = Some(parse_raw_route_policies(body)?),
-        Rule::rewrite_block => fields.rewrite = Some(parse_raw_rewrite(body)),
-        Rule::inbound_headers_block => fields.inbound_headers = Some(parse_raw_inbound_headers(body)),
-        Rule::outbound_headers_block => fields.outbound_headers = Some(parse_raw_outbound_headers(body)),
+        Rule::rewrite_block => fields.rewrite = Some(parse_raw_rewrite(body)?),
+        Rule::headers_block => {
+            if fields.headers.is_some() {
+                return Err(body.error("duplicate 'headers' block"));
+            }
+            fields.headers = Some(parse_raw_headers(body)?);
+        },
+        Rule::legacy_headers_block => {
+            let keyword = body.as_str().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
+            return Err(body.error(format!(
+                "'{keyword}' was replaced by headers {{ request_ingress {{ }} request_upstream {{ }} response_origin {{ }} response_egress {{ }} }}"
+            )));
+        },
         Rule::timeouts_block => fields.timeouts = Some(parse_raw_timeouts(body)?),
         Rule::streaming_block => fields.streaming = Some(parse_raw_streaming(body)),
         Rule::route_hosts => fields.hosts = Some(extract_raw_array(body.into_inner().next().unwrap())),
@@ -860,14 +1089,18 @@ fn parse_raw_route_policies(pair: pest::iterators::Pair<Rule>) -> Result<RawRout
 // REWRITE / HEADERS / TIMEOUTS / STREAMING
 // ============================================================================
 
-fn parse_raw_rewrite(pair: pest::iterators::Pair<Rule>) -> RawUriRewrite {
+fn parse_raw_rewrite(pair: pest::iterators::Pair<Rule>) -> Result<RawUriRewrite, ConfigError> {
+    let mut path = None;
     let mut strip_prefix = None;
     let mut strip_suffix = None;
-    let mut replaces = Vec::new();
+    let mut replaces = None;
     let mut trailing_slash = None;
 
     for directive in pair.into_inner() {
         match directive.as_rule() {
+            Rule::rewrite_path => {
+                path = Some(extract_str(directive.into_inner().next().unwrap()));
+            },
             Rule::rewrite_strip_prefix => {
                 strip_prefix = Some(extract_str(directive.into_inner().next().unwrap()));
             },
@@ -875,167 +1108,100 @@ fn parse_raw_rewrite(pair: pest::iterators::Pair<Rule>) -> RawUriRewrite {
                 strip_suffix = Some(extract_str(directive.into_inner().next().unwrap()));
             },
             Rule::rewrite_replace => {
-                let mut inner = directive.into_inner();
+                if replaces.is_some() {
+                    return Err(directive.error("rewrite: duplicate 'replace' block"));
+                }
+                let rules = directive.into_inner().map(|rule| {
+                    let mut inner = rule.into_inner();
+                    (extract_str(inner.next().unwrap()), extract_str(inner.next().unwrap()))
+                });
+                replaces = Some(rules.collect());
+            },
+            Rule::rewrite_replace_legacy => {
+                let mut inner = directive.clone().into_inner();
                 let from = extract_str(inner.next().unwrap());
                 let to = extract_str(inner.next().unwrap());
-                replaces.push((from, to));
+                return Err(directive.error(format!(
+                    "rewrite: 'replace' is a block: write replace {{ \"{from}\" = \"{to}\" }}"
+                )));
             },
             Rule::rewrite_trailing_slash => {
                 trailing_slash = Some(extract_str(directive.into_inner().next().unwrap()));
             },
-            Rule::EOI => {},
             _ => {},
         }
     }
 
-    RawUriRewrite { strip_prefix, strip_suffix, replaces, trailing_slash }
+    Ok(RawUriRewrite {
+        path,
+        strip_prefix,
+        strip_suffix,
+        replaces: replaces.unwrap_or_default(),
+        trailing_slash,
+    })
 }
 
-fn parse_raw_inbound_headers(pair: pest::iterators::Pair<Rule>) -> RawRouteHeadersOpts<RawHeadersOps> {
-    let mut set = Vec::new();
-    let mut remove = Vec::new();
-    let mut to_upstream = None;
+const HEADER_STAGES: &str = "request_ingress, request_upstream, response_origin or response_egress";
 
-    for entry in pair.into_inner() {
-        match entry.as_rule() {
-            Rule::headers_set => {
-                let val = entry.into_inner().next().unwrap();
-                if val.as_rule() == Rule::inline_object {
-                    for ikv in val.into_inner() {
-                        if ikv.as_rule() == Rule::inline_kv {
-                            let mut ikv_inner = ikv.into_inner();
-                            let hname = extract_str(ikv_inner.next().unwrap());
-                            let hval = extract_value(ikv_inner.next().unwrap());
-                            set.push((hname, hval));
-                        }
+fn parse_raw_headers(pair: pest::iterators::Pair<Rule>) -> Result<RawHeaderStages, ConfigError> {
+    let mut stages = RawHeaderStages::default();
+    let mut seen = Vec::new();
+
+    for stage in pair.into_inner() {
+        let mut inner = stage.clone().into_inner();
+        let stage_name = inner.next().unwrap();
+        let name = stage_name.as_str();
+        let (ops, append_in) = match name {
+            "request_ingress" => (&mut stages.request_ingress, Some("request_upstream")),
+            "request_upstream" => (&mut stages.request_upstream, None),
+            "response_origin" => (&mut stages.response_origin, Some("response_egress")),
+            "response_egress" => (&mut stages.response_egress, None),
+            other => return Err(stage_name.error(format!("headers: unknown stage '{other}': use {HEADER_STAGES}"))),
+        };
+        if seen.contains(&name) {
+            return Err(stage.error(format!("headers: duplicate '{name}' block")));
+        }
+        seen.push(name);
+
+        for op in inner {
+            let mut kv = op.clone().into_inner();
+            let operation = kv.next().unwrap().as_str();
+            let value = kv.next().unwrap().into_inner().next().unwrap();
+            let is = |rule: Rule| value.as_rule() == rule;
+
+            match operation {
+                "remove" if is(Rule::array) => ops.remove.extend(extract_raw_array(value)),
+                "remove" => return Err(op.error("headers: remove takes a list of names: remove = [\"X-Name\"]")),
+                "set" | "append" if !is(Rule::inline_object) => {
+                    return Err(op.error(format!(
+                        "headers: {operation} takes names and values: {operation} = {{ \"X-Name\" = \"value\" }}"
+                    )));
+                },
+                "append" if append_in.is_some() => {
+                    return Err(op.error(format!(
+                        "headers: {name} does not append: append in {}",
+                        append_in.unwrap_or_default()
+                    )));
+                },
+                "set" | "append" => {
+                    let pairs = value.into_inner().filter(|kv| kv.as_rule() == Rule::inline_kv).map(|kv| {
+                        let mut kv = kv.into_inner();
+                        let name = extract_str(kv.next().unwrap());
+                        (name, extract_value(kv.next().unwrap()))
+                    });
+                    if operation == "set" {
+                        ops.set.extend(pairs);
+                    } else {
+                        ops.append.extend(pairs);
                     }
-                }
-            },
-            Rule::headers_remove => {
-                let val = entry.into_inner().next().unwrap();
-                remove = extract_raw_array(val);
-            },
-            Rule::headers_add => {
-                let val = entry.into_inner().next().unwrap();
-                if val.as_rule() == Rule::inline_object {
-                    for ikv in val.into_inner() {
-                        if ikv.as_rule() == Rule::inline_kv {
-                            let mut ikv_inner = ikv.into_inner();
-                            let hname = extract_str(ikv_inner.next().unwrap());
-                            let hval = extract_value(ikv_inner.next().unwrap());
-                            set.push((hname, hval));
-                        }
-                    }
-                }
-            },
-            Rule::headers_to_upstream => {
-                to_upstream = Some(Box::new(parse_raw_headers_direction(entry)));
-            },
-            Rule::EOI => {},
-            _ => {},
+                },
+                "add" => return Err(op.error("headers: 'add' is now 'append'")),
+                other => return Err(op.error(format!("headers: unknown operation '{other}': use remove, set or append"))),
+            }
         }
     }
 
-    RawRouteHeadersOpts {
-        opts: RawHeadersOps { set, remove },
-        upstream: to_upstream
-            .map(|d| RawHeadersOps { set: d.set, remove: d.remove })
-            .unwrap_or(RawHeadersOps { set: Vec::new(), remove: Vec::new() }),
-    }
-}
-
-fn parse_raw_outbound_headers(pair: pest::iterators::Pair<Rule>) -> RawRouteHeadersOpts<RawHeadersRemove> {
-    let mut set = Vec::new();
-    let mut remove = Vec::new();
-    let mut from_upstream = None;
-
-    for entry in pair.into_inner() {
-        match entry.as_rule() {
-            Rule::headers_set => {
-                let val = entry.into_inner().next().unwrap();
-                if val.as_rule() == Rule::inline_object {
-                    for ikv in val.into_inner() {
-                        if ikv.as_rule() == Rule::inline_kv {
-                            let mut ikv_inner = ikv.into_inner();
-                            let hname = extract_str(ikv_inner.next().unwrap());
-                            let hval = extract_value(ikv_inner.next().unwrap());
-                            set.push((hname, hval));
-                        }
-                    }
-                }
-            },
-            Rule::headers_remove => {
-                let val = entry.into_inner().next().unwrap();
-                remove = extract_raw_array(val);
-            },
-            Rule::headers_add => {
-                let val = entry.into_inner().next().unwrap();
-                if val.as_rule() == Rule::inline_object {
-                    for ikv in val.into_inner() {
-                        if ikv.as_rule() == Rule::inline_kv {
-                            let mut ikv_inner = ikv.into_inner();
-                            let hname = extract_str(ikv_inner.next().unwrap());
-                            let hval = extract_value(ikv_inner.next().unwrap());
-                            set.push((hname, hval));
-                        }
-                    }
-                }
-            },
-            Rule::headers_from_upstream => {
-                from_upstream = Some(Box::new(parse_raw_headers_direction(entry)));
-            },
-            Rule::EOI => {},
-            _ => {},
-        }
-    }
-
-    let upstream_remove = from_upstream.map(|d| d.remove).unwrap_or_default();
-
-    RawRouteHeadersOpts {
-        opts: RawHeadersOps { set, remove },
-        upstream: RawHeadersRemove { remove: upstream_remove },
-    }
-}
-
-fn parse_raw_headers_direction(pair: pest::iterators::Pair<Rule>) -> RawHeadersOps {
-    let mut set = Vec::new();
-    let mut remove = Vec::new();
-
-    for entry in pair.into_inner() {
-        match entry.as_rule() {
-            Rule::headers_direction_set => {
-                let val = entry.into_inner().next().unwrap();
-                if val.as_rule() == Rule::inline_object {
-                    for ikv in val.into_inner() {
-                        if ikv.as_rule() == Rule::inline_kv {
-                            let mut ikv_inner = ikv.into_inner();
-                            let hname = extract_str(ikv_inner.next().unwrap());
-                            let hval = extract_value(ikv_inner.next().unwrap());
-                            set.push((hname, hval));
-                        }
-                    }
-                }
-            },
-            Rule::headers_direction_remove => {
-                let val = entry.into_inner().next().unwrap();
-                remove = extract_raw_array(val);
-            },
-            Rule::headers_to_upstream => {
-                let nested = parse_raw_headers_direction(entry);
-                set.extend(nested.set);
-                remove.extend(nested.remove);
-            },
-            Rule::headers_from_upstream => {
-                let nested = parse_raw_headers_direction(entry);
-                set.extend(nested.set);
-                remove.extend(nested.remove);
-            },
-            Rule::EOI => {},
-            _ => {},
-        }
-    }
-
-    RawHeadersOps { set, remove }
+    Ok(stages)
 }
 
 fn parse_raw_timeouts(pair: pest::iterators::Pair<Rule>) -> Result<RawRouteTimeouts, ConfigError> {
@@ -1180,27 +1346,49 @@ fn parse_raw_auth_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawAuthC
                 config.refresh = Some(parse_raw_refresh(body));
             },
             Rule::auth_mode => {
-                config.mode = Some(parse_raw_auth_mode(body));
+                if config.mode.is_some() {
+                    return Err(body.error("auth: duplicate 'mode' block"));
+                }
+                config.mode = Some(parse_raw_auth_mode(body)?);
             },
             Rule::auth_client_secret => {
-                config.client_secret = body.into_inner().next().map(parse_raw_secret);
+                config.client_secret = body.into_inner().next().map(parse_raw_secret).transpose()?;
             },
-            _ => {
-                if let Some((key, value)) = extract_key_value_from_pair(body) {
-                    match key {
-                        "issuer" => config.issuer = Some(value),
-                        "audience" => config.audience = Some(value),
-                        "client_id" => config.client_id = Some(value),
-                        "dpop_proof" => config.dpop_proof = Some(value),
-                        "exclude_paths" => config.exclude_paths = split_csv_values(value),
-                        _ => {},
-                    }
+            Rule::auth_issuer
+            | Rule::auth_audience
+            | Rule::auth_client_id
+            | Rule::auth_dpop_proof
+            | Rule::auth_exclude_paths
+            | Rule::key_value => {
+                let Some((key, value)) = extract_key_value_from_pair(body.clone()) else {
+                    return Err(body.error("auth: expected key = value"));
+                };
+                match key {
+                    "issuer" => config.issuer = Some(value),
+                    "audience" => config.audience = Some(value),
+                    "client_id" => config.client_id = Some(value),
+                    "client_secret" => config.client_secret = Some(RawSecretValue::literal(value)),
+                    "dpop_proof" => config.dpop_proof = Some(value),
+                    "exclude_paths" => config.exclude_paths = split_csv_values(value),
+                    "mode" => return Err(body.error(MODE_IS_A_BLOCK)),
+                    other => return Err(body.error(format!("auth policy does not take '{other}'"))),
                 }
             },
+            Rule::waf_mode => return Err(body.error(MODE_IS_A_BLOCK)),
+            Rule::EOI => {},
+            _ => return Err(body.error(format!("auth policy does not take '{}'", entry_name(&body)))),
         }
     }
 
     Ok(config)
+}
+
+const MODE_IS_A_BLOCK: &str = "auth: 'mode' is a block, e.g. mode \"jwks\" { algorithms = [\"RS256\"] } or mode \"static\" { key = env(\"JWT_SECRET_KEY\") alg = \"HS256\" }";
+
+fn entry_name<'a>(pair: &pest::iterators::Pair<'a, Rule>) -> &'a str {
+    let text = pair.as_str();
+    let end = text.find(|c: char| c.is_whitespace() || matches!(c, '=' | '{' | '"')).unwrap_or(text.len());
+    &text[..end]
 }
 
 fn parse_raw_waf_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawWafConfig, ConfigError> {
@@ -1243,9 +1431,14 @@ fn parse_raw_limiter_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawLi
         strategy: None,
         identifier: None,
         exclude_paths: Vec::new(),
+        key_seed: None,
     };
 
     for body in pairs {
+        if body.as_rule() == Rule::limiter_key_seed {
+            config.key_seed = body.into_inner().next().map(parse_raw_secret).transpose()?;
+            continue;
+        }
         if let Some((key, value)) = extract_key_value_from_pair(body) {
             match key {
                 "rate" => config.rate = Some(parse_rate(value)?),
@@ -1253,6 +1446,7 @@ fn parse_raw_limiter_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawLi
                 "strategy" => config.strategy = Some(value),
                 "identifier" => config.identifier = Some(value),
                 "exclude_paths" => config.exclude_paths = split_csv_values(value),
+                "key_seed" => config.key_seed = Some(RawSecretValue::literal(value)),
                 _ => {},
             }
         }
@@ -1346,20 +1540,37 @@ fn parse_raw_refresh(pair: pest::iterators::Pair<Rule>) -> RawRefreshConfig {
     RawRefreshConfig { enabled, endpoint, sources, inject }
 }
 
-fn parse_raw_secret(pair: pest::iterators::Pair<'_, Rule>) -> RawSecretValue<'_> {
-    match pair.as_rule() {
-        Rule::env => RawSecretValue::Env(EnvVar(Cow::Borrowed(extract_str(pair.into_inner().next().unwrap())))),
-        _ => RawSecretValue::Literal(extract_str(pair)),
+fn parse_raw_secret(pair: pest::iterators::Pair<'_, Rule>) -> Result<RawSecretValue<'_>, ConfigError> {
+    let rule = pair.as_rule();
+    if !matches!(rule, Rule::env | Rule::file) {
+        return Ok(RawSecretValue::literal(extract_str(pair)));
     }
+
+    let mut inner = pair.clone().into_inner();
+    let target = extract_str(inner.next().unwrap());
+    let format = inner
+        .next()
+        .map(|format| SecretFormat::parse(format.as_str()).map_err(|e| format.error(e)))
+        .transpose()?;
+    let source = match rule {
+        Rule::env => RawSecretSource::Env(EnvVar(Cow::Borrowed(target))),
+        _ => RawSecretSource::File(target),
+    };
+    if target.is_empty() {
+        return Err(pair.error("a secret source needs a name: env(\"NAME\") or file(\"path\")"));
+    }
+    Ok(RawSecretValue { source, format })
 }
 
-fn parse_raw_auth_mode(pair: pest::iterators::Pair<Rule>) -> RawAuthMode {
+fn parse_raw_auth_mode(pair: pest::iterators::Pair<Rule>) -> Result<RawAuthMode, ConfigError> {
     let mut inner = pair.into_inner();
     let mode_type = extract_str(inner.next().unwrap());
 
     let mut uri = None;
     let mut ttl = None;
     let mut algorithms = Vec::new();
+    let mut key = None;
+    let mut alg = None;
 
     for entry in inner {
         match entry.as_rule() {
@@ -1374,15 +1585,55 @@ fn parse_raw_auth_mode(pair: pest::iterators::Pair<Rule>) -> RawAuthMode {
                 let val = entry.into_inner().next().unwrap();
                 algorithms = extract_raw_array(val);
             },
-            Rule::EOI => {},
+            Rule::auth_mode_key => {
+                key = entry.into_inner().next().map(parse_raw_secret).transpose()?;
+            },
+            Rule::auth_mode_alg => {
+                alg = Some(extract_str(entry.into_inner().next().unwrap()));
+            },
             _ => {},
         }
     }
 
+    let only = |mode: &str, allowed: &[&str]| -> Result<(), ConfigError> {
+        let given = [
+            ("uri", uri.is_some()),
+            ("ttl", ttl.is_some()),
+            ("algorithms", !algorithms.is_empty()),
+            ("key", key.is_some()),
+            ("alg", alg.is_some()),
+        ];
+        match given.iter().find(|(name, set)| *set && !allowed.contains(name)) {
+            Some((name, _)) => Err(ConfigError::parse(format!("auth mode \"{mode}\" does not take '{name}'"))),
+            None => Ok(()),
+        }
+    };
+
     match mode_type {
-        "jwks" => RawAuthMode::Jwks { uri, ttl, algorithms },
-        "oidc" => RawAuthMode::Oidc { discovery_url: uri, ttl },
-        _ => RawAuthMode::Jwks { uri, ttl, algorithms },
+        "jwks" => {
+            only("jwks", &["uri", "ttl", "algorithms"])?;
+            if algorithms.is_empty() {
+                return Err(ConfigError::parse(
+                    "auth mode \"jwks\" needs algorithms, e.g. algorithms = [\"RS256\"]",
+                ));
+            }
+            Ok(RawAuthMode::Jwks { uri, ttl, algorithms })
+        },
+        "oidc" => {
+            only("oidc", &["uri", "ttl"])?;
+            Ok(RawAuthMode::Oidc { discovery_url: uri, ttl })
+        },
+        "static" => {
+            only("static", &["key", "alg"])?;
+            let secret_key =
+                key.ok_or_else(|| ConfigError::parse("auth mode \"static\" needs key = env(\"NAME\") or a base64 key"))?;
+            let alg =
+                alg.ok_or_else(|| ConfigError::parse("auth mode \"static\" needs alg = \"HS256\", \"HS384\" or \"HS512\""))?;
+            Ok(RawAuthMode::Static { secret_key, alg })
+        },
+        other => Err(ConfigError::parse(format!(
+            "unknown auth mode \"{other}\", expected \"jwks\", \"oidc\" or \"static\""
+        ))),
     }
 }
 
@@ -1431,29 +1682,24 @@ fn parse_raw_cookie_config(pair: pest::iterators::Pair<Rule>) -> RawCookieConfig
     let mut http_only = None;
     let mut same_site = None;
 
-    for entry in pair.into_inner() {
-        if entry.as_rule() == Rule::inject_cookie_entry {
-            for field in entry.into_inner() {
-                match field.as_rule() {
-                    Rule::inject_cookie_name => {
-                        name = extract_str(field.into_inner().next().unwrap());
-                    },
-                    Rule::inject_cookie_path => {
-                        path = Some(extract_str(field.into_inner().next().unwrap()));
-                    },
-                    Rule::inject_cookie_secure => {
-                        secure = Some(extract_str(field.into_inner().next().unwrap()) == "true");
-                    },
-                    Rule::inject_cookie_http_only => {
-                        http_only = Some(extract_str(field.into_inner().next().unwrap()) == "true");
-                    },
-                    Rule::inject_cookie_same_site => {
-                        same_site = Some(extract_str(field.into_inner().next().unwrap()));
-                    },
-                    Rule::EOI => {},
-                    _ => {},
-                }
-            }
+    for field in pair.into_inner() {
+        match field.as_rule() {
+            Rule::inject_cookie_name => {
+                name = extract_str(field.into_inner().next().unwrap());
+            },
+            Rule::inject_cookie_path => {
+                path = Some(extract_str(field.into_inner().next().unwrap()));
+            },
+            Rule::inject_cookie_secure => {
+                secure = Some(extract_str(field.into_inner().next().unwrap()) == "true");
+            },
+            Rule::inject_cookie_http_only => {
+                http_only = Some(extract_str(field.into_inner().next().unwrap()) == "true");
+            },
+            Rule::inject_cookie_same_site => {
+                same_site = Some(extract_str(field.into_inner().next().unwrap()));
+            },
+            _ => {},
         }
     }
 
@@ -1624,18 +1870,23 @@ master "ophan-01" {
     user = "www-data"
     workers = "auto"
     pid = "/run/ophan.pid"
-    error_log = "/var/log/ophan/error.log"
     includes = "/etc/ophan/gateways/*.conf"
 }
 "#;
         let m = parse_raw_master(input).unwrap();
         assert_eq!(m.name, "ophan-01");
-        assert_eq!(m.user, "www-data");
+        assert_eq!(m.user, Some("www-data"));
         assert!(matches!(m.workers, RawWorkers::Auto));
-        assert_eq!(m.pid, "/run/ophan.pid");
-        assert_eq!(m.error_log, "/var/log/ophan/error.log");
-        assert_eq!(m.includes.len(), 1);
-        assert_eq!(m.includes[0], "/etc/ophan/gateways/*.conf");
+        assert_eq!(m.pid, Some("/run/ophan.pid"));
+        assert_eq!(m.includes, ["/etc/ophan/gateways/*.conf"]);
+        assert!(m.log.is_none() && m.admin.is_none() && m.shutdown.is_none());
+    }
+
+    #[test]
+    fn test_parse_master_without_optional_fields() {
+        let m = parse_raw_master(r#"master "m" { includes = "gateways/*.conf" }"#).unwrap();
+        assert_eq!(m.user, None);
+        assert_eq!(m.pid, None);
     }
 
     #[test]
@@ -1650,30 +1901,93 @@ master "test" {
     }
 
     #[test]
-    fn test_parse_master_metrics_block() {
+    fn test_parse_master_cloud_blocks() {
         let input = r#"
 master "test" {
-    metrics {
-        listen = "unix:/run/ophan/metrics.sock"
-        path = "/internal/metrics"
+    logging {
+        format = "json"
+        level = "info"
+        output = "stderr"
+        access_log { enabled = true  output = "stdout" }
+    }
+    admin { listen = "0.0.0.0:9090"  metrics = "/metrics"  health = true }
+    shutdown { drain_delay = "5s"  timeout = "30s" }
+    reload { watch = "10s" }
+    tracing {
+        propagate = ["w3c", "b3"]
+        otlp { endpoint = "http://otel:4318"  sample = 0.25 }
     }
 }
 "#;
         let m = parse_raw_master(input).unwrap();
-        let metrics = m.metrics.expect("metrics block");
-        assert_eq!(metrics.listen, Some("unix:/run/ophan/metrics.sock"));
-        assert_eq!(metrics.path, Some("/internal/metrics"));
+
+        let log = m.log.unwrap();
+        assert_eq!(
+            (log.format, log.level, log.output),
+            (Some("json"), Some("info"), Some("stderr"))
+        );
+        let access = log.access_log.unwrap();
+        assert_eq!((access.enabled, access.output), (Some(true), Some("stdout")));
+
+        let admin = m.admin.unwrap();
+        assert_eq!(admin.listen, Some("0.0.0.0:9090"));
+        assert_eq!(admin.metrics, Some(RawAdminEndpoint::Path("/metrics")));
+        assert_eq!(admin.health, Some(RawAdminEndpoint::Enabled(true)));
+
+        let shutdown = m.shutdown.unwrap();
+        assert_eq!(shutdown.drain_delay, Some(Duration::from_secs(5)));
+        assert_eq!(shutdown.timeout, Some(Duration::from_secs(30)));
+
+        assert_eq!(m.reload.unwrap().watch, Some(Some(Duration::from_secs(10))));
+
+        let tracing = m.tracing.unwrap();
+        assert_eq!(tracing.propagate, Some(vec!["w3c", "b3"]));
+        let otlp = tracing.otlp.unwrap();
+        assert_eq!((otlp.endpoint, otlp.sample), (Some("http://otel:4318"), Some(0.25)));
     }
 
     #[test]
-    fn test_parse_master_duplicate_metrics_block() {
+    fn test_parse_reload_watch_off() {
+        let m = parse_raw_master(r#"master "t" { reload { watch = false } }"#).unwrap();
+        assert_eq!(m.reload.unwrap().watch, Some(None));
+        assert!(parse_raw_master(r#"master "t" { reload { watch = true } }"#).is_err());
+    }
+
+    #[test]
+    fn test_parse_master_removed_fields_explain_the_migration() {
+        let error = parse_raw_master(r#"master "t" { error_log = "/var/log/ophan/error.log" }"#).unwrap_err();
+        assert!(error.to_string().contains("logging { output"), "{error}");
+
+        let error = parse_raw_master(r#"master "t" { metrics { listen = "127.0.0.1:9100" } }"#).unwrap_err();
+        assert!(error.to_string().contains("admin {"), "{error}");
+    }
+
+    #[test]
+    fn test_parse_master_duplicate_blocks() {
+        for block in ["logging { }", "admin { listen = \"127.0.0.1:9100\" }", "shutdown { }", "reload { }", "tracing { }"] {
+            let input = format!("master \"test\" {{ {block} {block} }}");
+            assert!(parse_raw_master(&input).is_err(), "{block}");
+        }
+    }
+
+    #[test]
+    fn test_parse_upstream_discovery() {
         let input = r#"
-master "test" {
-    metrics { listen = "127.0.0.1:9100" }
-    metrics { listen = "127.0.0.1:9101" }
+upstreams {
+    upstream "api" {
+        discovery {
+            driver = "dns"
+            dns = "api.default.svc.cluster.local:8080"
+            refresh_interval = "15s"
+        }
+    }
 }
 "#;
-        assert!(parse_raw_master(input).is_err());
+        let gw = parse_raw_gateway(input).unwrap();
+        let discovery = gw.upstreams[0].discovery.as_ref().unwrap();
+        assert_eq!(discovery.driver, Some("dns"));
+        assert_eq!(discovery.dns, Some("api.default.svc.cluster.local:8080"));
+        assert_eq!(discovery.refresh_interval, Some(Duration::from_secs(15)));
     }
 
     #[test]
@@ -1803,11 +2117,11 @@ upstreams {
             "api-1:8080",
             { endpoint = "api-2:8080", weight = 50 }
         ]
-        health_check = {
-            path = "/health",
-            interval = "10s",
-            timeout = "2s",
-            healthy_threshold = 2,
+        health_check {
+            path = "/health"
+            interval = "10s"
+            timeout = "2s"
+            healthy_threshold = 2
             unhealthy_threshold = 3
         }
     }
@@ -1880,14 +2194,15 @@ routes {
             trailing_slash = "ensure"
         }
 
-        inbound_headers {
-            set = { "X-Client-Layer" = "edge" }
-            remove = ["X-Bad-Header"]
-        }
-
-        outbound_headers {
-            set = { "Cache-Control" = "no-store" }
-            remove = ["Server", "X-Powered-By"]
+        headers {
+            request_ingress {
+                set = { "X-Client-Layer" = "edge" }
+                remove = ["X-Bad-Header"]
+            }
+            response_egress {
+                set = { "Cache-Control" = "no-store" }
+                remove = ["Server", "X-Powered-By"]
+            }
         }
     }
 }
@@ -1912,8 +2227,7 @@ routes {
                 assert_eq!(rw.strip_prefix, Some("/api"));
                 assert_eq!(rw.trailing_slash, Some("ensure"));
 
-                assert!(p.inbound_headers.is_some());
-                assert!(p.outbound_headers.is_some());
+                assert!(p.headers.is_some());
             },
             _ => panic!("expected Path route"),
         }
@@ -2026,6 +2340,47 @@ policy auth "default" {
                 assert_eq!(sources.len(), 2);
             },
             _ => panic!("expected Auth policy"),
+        }
+    }
+
+    #[test]
+    fn listener_head_limits() {
+        let input = r#"
+name = "gw"
+listeners {
+    listener "l" {
+        address = "127.0.0.1:80"
+        limits { request_size = 1mb  header_size = 16kb }
+        timeouts { idle = "5s"  header = "10s"  keepalive = "30s" }
+    }
+}
+"#;
+        let gw = parse_raw_gateway(input).unwrap();
+        let listener = &gw.listeners[0];
+        assert_eq!(listener.limits.as_ref().unwrap().header_size, Some(ByteSize(16 * 1024)));
+        let timeouts = listener.timeouts.as_ref().unwrap();
+        assert_eq!(timeouts.header, Some(Duration::from_secs(10)));
+        assert_eq!(timeouts.idle, Some(Duration::from_secs(5)));
+        assert_eq!(timeouts.keepalive, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn sizes_accept_quotes() {
+        for value in ["10mb", "\"10mb\""] {
+            let input = format!(
+                r#"
+name = "gw"
+listeners {{ listener "l" {{ address = "127.0.0.1:80"  limits {{ request_size = {value} }} }} }}
+policy waf "w" {{ max_body_size = {value} }}
+"#
+            );
+            let gw = parse_raw_gateway(&input).unwrap();
+            let limits = gw.listeners[0].limits.as_ref().unwrap();
+            assert_eq!(limits.request_size, Some(ByteSize(10 * 1024 * 1024)), "{value}");
+            let RawPolicy::Waf { config, .. } = &gw.policies[0] else {
+                panic!("expected a waf policy");
+            };
+            assert_eq!(config.max_body_size, Some(ByteSize(10 * 1024 * 1024)), "{value}");
         }
     }
 
@@ -2164,15 +2519,167 @@ policy auth "literal" {
         let gw = parse_raw_gateway(input).unwrap();
         match &gw.policies[0] {
             RawPolicy::Auth { config, .. } => {
-                assert!(matches!(&config.client_secret, Some(RawSecretValue::Env(env)) if env.0 == "OPHAN_CLIENT_SECRET"));
+                assert!(matches!(
+                    &config.client_secret,
+                    Some(RawSecretValue { source: RawSecretSource::Env(env), format: None }) if env.0 == "OPHAN_CLIENT_SECRET"
+                ));
             },
             _ => panic!("expected Auth policy"),
         }
         match &gw.policies[1] {
             RawPolicy::Auth { config, .. } => {
-                assert!(matches!(config.client_secret, Some(RawSecretValue::Literal("s3cret"))));
+                assert!(matches!(
+                    config.client_secret,
+                    Some(RawSecretValue { source: RawSecretSource::Literal("s3cret"), format: None })
+                ));
             },
             _ => panic!("expected Auth policy"),
+        }
+    }
+
+    #[test]
+    fn test_parse_secret_sources() {
+        let input = r#"
+policy auth "a" {
+    issuer = "https://auth.example.com"
+    client_secret = file("/run/secrets/client", base64url)
+    mode "static" { key = env("JWT_KEY", utf8) alg = "HS256" }
+}
+listeners {
+    listener "l" {
+        address = "0.0.0.0:8080"
+        trusted_proxies {
+            allowed_ips = ["10.0.0.0/8"]
+            require_header { name = "X-Origin-Secret" value = env("ORIGIN_SECRET", base64) }
+        }
+    }
+}
+routes {
+    path "/a" {
+        backend = upstream("api")
+        policies { auth extends "a" { client_secret = env("ROUTE_SECRET") } }
+    }
+    path "/b" {
+        backend = upstream("api")
+        policies { auth { issuer = "https://auth.example.com" client_secret = file("/run/secrets/b") } }
+    }
+}
+"#;
+        let gw = parse_raw_gateway(input).unwrap();
+        let RawPolicy::Auth { config, .. } = &gw.policies[0] else {
+            panic!("expected Auth policy");
+        };
+        assert!(matches!(
+            config.client_secret,
+            Some(RawSecretValue {
+                source: RawSecretSource::File("/run/secrets/client"),
+                format: Some(SecretFormat::Base64Url)
+            })
+        ));
+        assert!(matches!(
+            &config.mode,
+            Some(RawAuthMode::Static { secret_key: RawSecretValue { source: RawSecretSource::Env(env), format: Some(SecretFormat::Utf8) }, .. })
+                if env.0 == "JWT_KEY"
+        ));
+
+        let required = gw.listeners[0].trusted_proxies.as_ref().unwrap().require_header.as_ref().unwrap();
+        assert!(matches!(
+            &required.value,
+            Some(RawSecretValue { source: RawSecretSource::Env(env), format: Some(SecretFormat::Base64) }) if env.0 == "ORIGIN_SECRET"
+        ));
+
+        let route_auth = |i: usize| match &gw.routes[i] {
+            RawRoute::Path(p) => p.policies.as_ref().unwrap().auth.clone().unwrap(),
+            _ => panic!("expected Path"),
+        };
+        assert!(matches!(
+            route_auth(0),
+            RawRouteAction::Extends { overrides: RawAuthConfig { client_secret: Some(RawSecretValue { source: RawSecretSource::Env(env), .. }), .. }, .. }
+                if env.0 == "ROUTE_SECRET"
+        ));
+        assert!(matches!(
+            route_auth(1),
+            RawRouteAction::Inline(RawAuthConfig {
+                client_secret: Some(RawSecretValue { source: RawSecretSource::File("/run/secrets/b"), .. }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_secret_source_errors() {
+        for (secret, expected) in [(r#"env("X", hex)"#, "unknown secret format 'hex'"), (r#"file("")"#, "needs a name")] {
+            let input = format!("policy auth \"a\" {{ issuer = \"https://a\" client_secret = {secret} }}");
+            let err = parse_raw_gateway(&input).unwrap_err().to_string();
+            assert!(err.contains(expected), "{secret}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_auth_modes() {
+        let input = r#"
+name = "test-gw"
+policy auth "hmac" {
+    issuer = "https://auth.example.com"
+    mode "static" {
+        key = env("JWT_SECRET_KEY")
+        alg = "HS384"
+    }
+}
+policy auth "hmac-inline" {
+    issuer = "https://auth.example.com"
+    mode "static" { key = "c2VjcmV0" alg = "HS256" }
+}
+policy auth "oidc" {
+    issuer = "https://auth.example.com"
+    mode "oidc" { discovery_url = "http://idp.internal/.well-known/openid-configuration" }
+}
+"#;
+        let gw = parse_raw_gateway(input).unwrap();
+        let mode = |i: usize| match &gw.policies[i] {
+            RawPolicy::Auth { config, .. } => config.mode.clone().expect("mode"),
+            _ => panic!("expected Auth policy"),
+        };
+        assert!(matches!(
+            mode(0),
+            RawAuthMode::Static { secret_key: RawSecretValue { source: RawSecretSource::Env(env), .. }, alg: "HS384" }
+                if env.0 == "JWT_SECRET_KEY"
+        ));
+        assert!(matches!(
+            mode(1),
+            RawAuthMode::Static {
+                secret_key: RawSecretValue { source: RawSecretSource::Literal("c2VjcmV0"), .. },
+                alg: "HS256"
+            }
+        ));
+        assert!(matches!(
+            mode(2),
+            RawAuthMode::Oidc {
+                discovery_url: Some("http://idp.internal/.well-known/openid-configuration"),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_auth_mode_errors() {
+        let cases = [
+            (r#"mode "jwk" { uri = "http://x" }"#, "unknown auth mode"),
+            (r#"mode "static" { alg = "HS256" }"#, "needs key"),
+            (r#"mode "static" { key = "a2V5" }"#, "needs alg"),
+            (r#"mode "jwks" { uri = "http://x" }"#, "needs algorithms"),
+            (r#"mode "jwks" { key = env("K") }"#, "does not take 'key'"),
+            (r#"mode "static" { key = "a2V5" uri = "http://x" }"#, "does not take 'uri'"),
+            (r#"mode = "jwks""#, "'mode' is a block"),
+            ("mode \"oidc\" { }\n    mode \"oidc\" { }", "duplicate 'mode'"),
+            (r#"allow_origins = ["*"]"#, "does not take 'allow_origins'"),
+            (r#"max_age = 60"#, "does not take 'max_age'"),
+            (r#"rules { }"#, "does not take 'rules'"),
+        ];
+        for (mode, expected) in cases {
+            let input = format!("name = \"gw\"\npolicy auth \"a\" {{\n    issuer = \"https://i\"\n    {mode}\n}}\n");
+            let err = parse_raw_gateway(&input).expect_err(mode).to_string();
+            assert!(err.contains(expected), "{mode}: {err}");
         }
     }
 
@@ -2327,6 +2834,27 @@ policy auth "default" {
                 let inject = refresh.inject.as_ref().unwrap();
                 assert_eq!(inject.access_token.len(), 2);
                 assert_eq!(inject.refresh_token.len(), 1);
+                assert!(matches!(
+                    inject.access_token[0],
+                    RawInjectTarget::Header { name: "X-Access-Token" }
+                ));
+                match &inject.access_token[1] {
+                    RawInjectTarget::Cookie(cookie) => {
+                        assert_eq!(cookie.name, "op_token");
+                        assert_eq!(cookie.path, Some("/"));
+                        assert_eq!(cookie.http_only, Some(true));
+                        assert_eq!(cookie.secure, Some(true));
+                        assert_eq!(cookie.same_site, Some("Lax"));
+                    },
+                    other => panic!("expected a cookie, got {other:?}"),
+                }
+                match &inject.refresh_token[0] {
+                    RawInjectTarget::Cookie(cookie) => {
+                        assert_eq!(cookie.name, "op_refresh");
+                        assert_eq!(cookie.same_site, None);
+                    },
+                    other => panic!("expected a cookie, got {other:?}"),
+                }
             },
             _ => panic!("expected Auth policy"),
         }
@@ -2894,24 +3422,28 @@ routes {
             chunked = false
         }
         rewrite {
-            strip_prefix "/api"
-            replace "/v1/*" -> "/v2/$1"
-            trailing_slash "ensure"
+            strip_prefix = "/api"
+            replace {
+                "/v1/*" = "/v2/$1"
+            }
+            trailing_slash = "ensure"
         }
-        inbound_headers {
-            set = { "X-Client-Layer" = "edge" }
-            remove = ["X-Bad-Header"]
-            to_upstream {
+        headers {
+            request_ingress {
+                set = { "X-Client-Layer" = "edge" }
+                remove = ["X-Bad-Header"]
+            }
+            request_upstream {
                 set = { "X-Forwarded-By" = "Ophan-Edge" }
                 remove = ["Authorization"]
             }
-        }
-        outbound_headers {
-            from_upstream {
+            response_origin {
                 remove = ["X-Internal-Cluster-ID"]
             }
-            set = { "Cache-Control" = "no-store" }
-            remove = ["Server", "X-Powered-By"]
+            response_egress {
+                set = { "Cache-Control" = "no-store" }
+                remove = ["Server", "X-Powered-By"]
+            }
         }
         policies {
             auth extends "oauth-default" {
@@ -2963,8 +3495,7 @@ policy limiter "limiter-default" {
                 assert_eq!(rw.replaces, vec![("/v1/*", "/v2/$1")]);
                 assert_eq!(rw.trailing_slash, Some("ensure"));
 
-                assert!(p.inbound_headers.is_some());
-                assert!(p.outbound_headers.is_some());
+                assert!(p.headers.is_some());
 
                 let pol = p.policies.as_ref().unwrap();
                 assert!(pol.auth.is_some());
@@ -3057,7 +3588,7 @@ name = "test-gw"
 upstreams {
     upstream "api" {
         static_servers = ["127.0.0.1:8080"]
-        health_check = { path = "/health", typo_key = "bad" }
+        health_check { path = "/health" typo_key = "bad" }
     }
 }
 "#;
@@ -3069,13 +3600,44 @@ upstreams {
     }
 
     #[test]
+    fn test_error_health_check_is_a_block() {
+        let input = r#"
+name = "test-gw"
+upstreams {
+    upstream "api" {
+        static_servers = ["127.0.0.1:8080"]
+        health_check = { path = "/health" }
+    }
+}
+"#;
+        let msg = parse_raw_gateway(input).unwrap_err().to_string();
+        assert!(msg.contains("'health_check' is a block"), "{msg}");
+    }
+
+    #[test]
+    fn test_error_health_check_duplicate() {
+        let input = r#"
+name = "test-gw"
+upstreams {
+    upstream "api" {
+        static_servers = ["127.0.0.1:8080"]
+        health_check { path = "/a" }
+        health_check { path = "/b" }
+    }
+}
+"#;
+        let msg = parse_raw_gateway(input).unwrap_err().to_string();
+        assert!(msg.contains("duplicate 'health_check'"), "{msg}");
+    }
+
+    #[test]
     fn test_error_health_check_bad_threshold() {
         let input = r#"
 name = "test-gw"
 upstreams {
     upstream "api" {
         static_servers = ["127.0.0.1:8080"]
-        health_check = { path = "/health", healthy_threshold = "not_a_number" }
+        health_check { path = "/health" healthy_threshold = "not_a_number" }
     }
 }
 "#;
@@ -3233,7 +3795,7 @@ routes {
         rewrite {
             strip_prefix = "/api"
             strip_suffix = ".json"
-            replace = "/v1/*" -> "/v2/$1"
+            replace { "/v1/*" = "/v2/$1" }
             trailing_slash = "ensure"
         }
     }
@@ -3248,7 +3810,7 @@ routes {
         rewrite {
             strip_prefix "/api"
             strip_suffix ".json"
-            replace "/v1/*" -> "/v2/$1"
+            replace { "/v1/*" = "/v2/$1" }
             trailing_slash "ensure"
         }
     }
@@ -3316,49 +3878,150 @@ policy auth "multi-source" {
     }
 
     #[test]
-    fn test_inbound_outbound_headers_nested() {
+    fn test_headers_stages() {
         let input = r#"
 name = "test-gw"
 routes {
     path "/api/*" {
         backend = upstream("api")
-        inbound_headers {
-            set = { "X-Request-Id" = "generated-id" }
-            remove = ["X-Internal"]
-            to_upstream {
-                set = { "X-Forwarded-By" = "edge" }
-                remove = ["Cookie"]
+        headers {
+            request_ingress {
+                remove = ["X-Bad-Header"]
+                set    = { "X-Client-Layer" = "edge" }
             }
-        }
-        outbound_headers {
-            set = { "X-Powered-By" = "none" }
-            remove = ["Server", "X-Runtime"]
-            from_upstream {
-                remove = ["X-Debug"]
+            request_upstream {
+                remove = ["Authorization"]
+                set    = { "X-Forwarded-By" = "Ophan-Edge" }
+                append = { "Via" = "1.1 ophan" }
+            }
+            response_origin {
+                remove = ["X-Internal-Cluster-ID"]
+                set    = { "X-Served-By" = "api" }
+            }
+            response_egress {
+                remove = ["Server", "X-Powered-By"]
+                set    = { "Cache-Control" = "no-store" }
+                append = { "Vary" = "Origin" }
             }
         }
     }
 }
-upstreams { upstream "api" { static_servers = ["127.0.0.1:80"] } }
 "#;
         let gw = parse_raw_gateway(input).unwrap();
-        match &gw.routes[0] {
-            RawRoute::Path(p) => {
-                let ih = p.inbound_headers.as_ref().unwrap();
-                assert_eq!(ih.opts.set.len(), 1);
-                assert_eq!(ih.opts.set[0], ("X-Request-Id", "generated-id"));
-                assert_eq!(ih.opts.remove, vec!["X-Internal"]);
-                assert_eq!(ih.upstream.set.len(), 1);
-                assert_eq!(ih.upstream.set[0], ("X-Forwarded-By", "edge"));
-                assert_eq!(ih.upstream.remove, vec!["Cookie"]);
+        let RawRoute::Path(p) = &gw.routes[0] else {
+            panic!("expected Path");
+        };
+        let h = p.headers.as_ref().unwrap();
+        assert_eq!(h.request_ingress.remove, vec!["X-Bad-Header"]);
+        assert_eq!(h.request_ingress.set, vec![("X-Client-Layer", "edge")]);
+        assert_eq!(h.request_upstream.remove, vec!["Authorization"]);
+        assert_eq!(h.request_upstream.set, vec![("X-Forwarded-By", "Ophan-Edge")]);
+        assert_eq!(h.request_upstream.append, vec![("Via", "1.1 ophan")]);
+        assert_eq!(h.response_origin.remove, vec!["X-Internal-Cluster-ID"]);
+        assert_eq!(h.response_origin.set, vec![("X-Served-By", "api")]);
+        assert_eq!(h.response_egress.remove, vec!["Server", "X-Powered-By"]);
+        assert_eq!(h.response_egress.set, vec![("Cache-Control", "no-store")]);
+        assert_eq!(h.response_egress.append, vec![("Vary", "Origin")]);
+    }
 
-                let oh = p.outbound_headers.as_ref().unwrap();
-                assert_eq!(oh.opts.set.len(), 1);
-                assert_eq!(oh.opts.set[0], ("X-Powered-By", "none"));
-                assert_eq!(oh.opts.remove, vec!["Server", "X-Runtime"]);
-                assert_eq!(oh.upstream.remove, vec!["X-Debug"]);
-            },
-            _ => panic!("expected Path"),
+    #[test]
+    fn test_headers_errors_say_what_to_write() {
+        for (body, expected) in [
+            (
+                r#"headers { request_ingress { append = { "X" = "1" } } }"#,
+                "append in request_upstream",
+            ),
+            (
+                r#"headers { response_origin { append = { "X" = "1" } } }"#,
+                "append in response_egress",
+            ),
+            (
+                r#"headers { response_egress { add = { "X" = "1" } } }"#,
+                "'add' is now 'append'",
+            ),
+            (
+                r#"headers { request_egress { remove = ["X"] } }"#,
+                "unknown stage 'request_egress'",
+            ),
+            (
+                r#"headers { request_upstream { replace = { "X" = "1" } } }"#,
+                "unknown operation 'replace'",
+            ),
+            (r#"headers { request_upstream { remove = "X" } }"#, "remove takes a list"),
+            (
+                r#"headers { request_upstream { set = ["X"] } }"#,
+                "set takes names and values",
+            ),
+            (
+                r#"headers { response_egress { remove = ["X"] } response_egress { remove = ["Y"] } }"#,
+                "duplicate 'response_egress'",
+            ),
+            (
+                r#"headers { response_egress { remove = ["X"] } } headers { request_ingress { remove = ["Y"] } }"#,
+                "duplicate 'headers'",
+            ),
+            (
+                r#"inbound_headers { set = { "X" = "1" } to_upstream { set = { "Y" = "{id}" } } }"#,
+                "'inbound_headers' was replaced",
+            ),
+            (
+                r#"outbound_headers { from_upstream { remove = ["X"] } }"#,
+                "'outbound_headers' was replaced",
+            ),
+        ] {
+            let input = format!("routes {{ path \"/\" {{ backend = upstream(\"api\") {body} }} }}");
+            let err = parse_raw_gateway(&input).unwrap_err().to_string();
+            assert!(err.contains(expected), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_replace_block() {
+        let input = r#"
+routes {
+    path "/api/*" {
+        backend = upstream("api")
+        rewrite {
+            strip_prefix   = "/api"
+            strip_suffix   = ".json"
+            trailing_slash = "strip"
+            replace {
+                "/v1/*"                = "/v2/$1"
+                "^/users/(\d+)/posts$" = "/posts?user=$1"
+            }
+        }
+    }
+}
+"#;
+        let gw = parse_raw_gateway(input).unwrap();
+        let RawRoute::Path(p) = &gw.routes[0] else {
+            panic!("expected Path");
+        };
+        let rw = p.rewrite.as_ref().unwrap();
+        assert_eq!(rw.strip_prefix, Some("/api"));
+        assert_eq!(rw.strip_suffix, Some(".json"));
+        assert_eq!(rw.trailing_slash, Some("strip"));
+        assert_eq!(
+            rw.replaces,
+            vec![("/v1/*", "/v2/$1"), (r"^/users/(\d+)/posts$", "/posts?user=$1")]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_errors() {
+        for (body, expected) in [
+            (
+                r#"rewrite { replace "/v1/*" -> "/v2/$1" }"#,
+                r#"write replace { "/v1/*" = "/v2/$1" }"#,
+            ),
+            (
+                r#"rewrite { replace { "/a" = "/b" } replace { "/c" = "/d" } }"#,
+                "duplicate 'replace'",
+            ),
+        ] {
+            let input = format!("routes {{ path \"/\" {{ backend = upstream(\"api\") {body} }} }}");
+            let err = parse_raw_gateway(&input).unwrap_err().to_string();
+            assert!(err.contains(expected), "{body}: {err}");
         }
     }
 
@@ -3369,11 +4032,11 @@ name = "test-gw"
 upstreams {
     upstream "svc" {
         static_servers = ["10.0.0.1:8080"]
-        health_check = {
-            path = "/ready",
-            interval = "15s",
-            timeout = "3s",
-            healthy_threshold = 3,
+        health_check {
+            path = "/ready"
+            interval = "15s"
+            timeout = "3s"
+            healthy_threshold = 3
             unhealthy_threshold = 5
         }
     }
@@ -3496,7 +4159,7 @@ name = "test-gw"
 upstreams {
     upstream "api" {
         static_servers = ["127.0.0.1:80"]
-        health_check = { path = "/health", healthy_threshold = "abc" }
+        health_check { path = "/health" healthy_threshold = "abc" }
     }
 }
 "#;

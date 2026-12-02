@@ -7,8 +7,6 @@ order: 500
 
 Ophan distributes traffic across backend servers using configurable load balancing algorithms. Load balancing is a property of the **upstream**, not the route.
 
-> **⚠️ In development** — Balancing strategies are being implemented.
-
 ---
 
 ## Minimal Upstream
@@ -43,7 +41,6 @@ upstreams {
             key  = "/etc/ophan/certs/gateway-key.pem"
         }
 
-        # Planned
         health_check {
             path                = "/health"
             interval            = "10s"
@@ -52,7 +49,6 @@ upstreams {
             unhealthy_threshold = 3
         }
 
-        # Planned
         circuit_breaker {
             consecutive_failures   = 5
             ejection_time          = "30s"
@@ -64,32 +60,48 @@ upstreams {
 
 ## Balancing Strategies
 
-| Strategy            | Description                                                 |
-| ------------------- | ----------------------------------------------------------- |
-| `round_robin`       | Distributes requests sequentially across servers (default)  |
-| `ip_hash`           | Routes requests from the same client IP to the same server  |
-| `least_connections` | Sends requests to the server with fewest active connections |
+| Strategy               | Description                                                 |
+| ---------------------- | ----------------------------------------------------------- |
+| `round_robin`          | Distributes requests sequentially across servers (default)  |
+| `weighted_round_robin` | Like `round_robin`, in proportion to each server's `weight` |
+| `ip_hash`              | Routes requests from the same client IP to the same server  |
+| `least_connections`    | Sends requests to the server with fewest active connections |
 
-| Strategy            | Type    | Adapts to load |
-| ------------------- | ------- | -------------- |
-| `round_robin`       | Static  | No             |
-| `ip_hash`           | Static  | No             |
-| `least_connections` | Dynamic | Yes            |
+| Strategy               | Type    | Adapts to load |
+| ---------------------- | ------- | -------------- |
+| `round_robin`          | Static  | No             |
+| `weighted_round_robin` | Static  | No             |
+| `ip_hash`              | Static  | No             |
+| `least_connections`    | Dynamic | Yes            |
 
 - Use **static** strategies when servers are similar and traffic is predictable.
 - Use **dynamic** (`least_connections`) when request cost varies or capacity is uneven.
 
 ## Weighted Balancing
 
-Servers can carry a weight to control traffic distribution. Higher weights receive proportionally more traffic:
+With `balance_strategy = "weighted_round_robin"` each server receives traffic in proportion
+to its `weight` (default `1`, from `1` to `65535`):
 
 ```hcl
-static_servers = [
-    "srv-1:8080",
-    { address = "srv-2:8080", weight = 50 },
-    { address = "srv-3:8080", weight = 100 }
-]
+upstream "api" {
+    balance_strategy = "weighted_round_robin"
+    static_servers = [
+        "srv-1:8080",                              # weight 1
+        { address = "srv-2:8080", weight = 2 },
+        { address = "srv-3:8080", weight = 5 }
+    ]
+}
 ```
+
+- Out of every 8 requests, `srv-1` gets 1, `srv-2` 2 and `srv-3` 5. The servers are
+  interleaved instead of receiving their whole weight in a row.
+- Unhealthy servers are skipped and the rest keep their proportions.
+- A weight of `0` is rejected; remove the server, or let a [health check](/health-checks)
+  take it out, to stop its traffic.
+- The other strategies ignore weights. Servers found by [DNS discovery](/service-discovery)
+  all have weight `1`.
+- Weights are applied on [reload](/deployment#hot-reload) without losing the server's health
+  state.
 
 ## Server List
 
@@ -131,14 +143,14 @@ upstream "payments" {
 }
 ```
 
-| Property   | Type      | Default                  | Description                                                    |
-| ---------- | --------- | ------------------------ | -------------------------------------------------------------- |
-| `sni`      | `String`  | Host of each address     | Server name sent in SNI and checked against the certificate    |
-| `ca`       | `String`  | System trust store       | PEM bundle of the CAs that sign the server certificates        |
-| `cert`     | `String`  | —                        | Client certificate chain presented to the servers (mTLS)       |
-| `key`      | `String`  | —                        | Private key of `cert`; `cert` and `key` go together            |
-| `versions` | `Array`   | `["TLS1.2", "TLS1.3"]`   | Lowest allowed version                                         |
-| `verify`   | `Boolean` | `true`                   | Verify the certificate chain and the server name               |
+| Property   | Type      | Default                | Description                                                 |
+| ---------- | --------- | ---------------------- | ----------------------------------------------------------- |
+| `sni`      | `String`  | Host of each address   | Server name sent in SNI and checked against the certificate |
+| `ca`       | `String`  | System trust store     | PEM bundle of the CAs that sign the server certificates     |
+| `cert`     | `String`  | —                      | Client certificate chain presented to the servers (mTLS)    |
+| `key`      | `String`  | —                      | Private key of `cert`; `cert` and `key` go together         |
+| `versions` | `Array`   | `["TLS1.2", "TLS1.3"]` | Lowest allowed version                                      |
+| `verify`   | `Boolean` | `true`                 | Verify the certificate chain and the server name            |
 
 - Servers given by IP need `sni` (the name in their certificate) unless `verify = false`.
 - The files are loaded and checked when the configuration is loaded, also by `ophan -t`: an
@@ -147,7 +159,7 @@ upstream "payments" {
 - Health checks of TLS servers only check that the port accepts connections.
 - `verify = false` logs a warning; use it only against test servers.
 
-## Circuit Breaking <span class="status-badge badge-planned">Planned</span>
+## Circuit Breaking
 
 ```hcl
 circuit_breaker {

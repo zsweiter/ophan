@@ -3,12 +3,15 @@ import { defineConfig } from "astro/config";
 import mdx from "@astrojs/mdx";
 import tailwindcss from "@tailwindcss/vite";
 import remarkGfm from "remark-gfm";
+import rehypeBaseLinks from "./src/plugins/rehype-base-links.mjs";
 import theme from "./shiki.theme.json" with { type: "json" };
+
+const base = "/ophan/";
 
 export default defineConfig({
     site: "https://zsweiter.github.io",
-    base: "/ophan/",
-    trailingSlash: "always",
+    base,
+    trailingSlash: "ignore",
     integrations: [mdx()],
     vite: {
         plugins: [tailwindcss()],
@@ -37,5 +40,6 @@ export default defineConfig({
         },
         // @ts-ignore
         remarkPlugins: [remarkGfm],
+        rehypePlugins: [[rehypeBaseLinks, { base }]],
     },
 });

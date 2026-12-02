@@ -101,7 +101,7 @@ master "bench" {
     user = "$(id -un)"
     workers = 4
     pid = "$WORK/ophan.pid"
-    error_log = "$WORK/error.log"
+    logging { output = "$WORK/error.log" }
     includes = "$WORK/gateways/*.conf"
 }
 EOF

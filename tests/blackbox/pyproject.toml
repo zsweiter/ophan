@@ -1,0 +1,28 @@
+[project]
+name = "ophan-blackbox"
+version = "0.1.0"
+description = "Black-box end-to-end suite: runs the ophan binary against mock upstreams and a mock OIDC provider"
+requires-python = ">=3.10"
+dependencies = [
+    "pytest>=8.4",
+    "pyjwt[crypto]>=2.10",
+    "h2>=4.1",
+    "pwntools>=4.13",
+    "psutil>=7.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["scenarios"]
+addopts = "-ra --tb=short --strict-markers"
+python_files = ["l*_*.py"]
+xfail_strict = true
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]

@@ -140,6 +140,55 @@ impl From<StatusCode> for GatewayError {
     }
 }
 
+/// Every server of the upstream has `max_requests` in flight: the request is shed with a 503,
+/// recorded in the access log but not logged as a server error.
+pub const AT_CAPACITY: pingora::ErrorType = pingora::ErrorType::Custom("UpstreamAtCapacity");
+/// The route names an upstream that is not registered: a configuration bug.
+pub const UPSTREAM_NOT_FOUND: pingora::ErrorType = pingora::ErrorType::Custom("UpstreamNotFound");
+/// The upstream has no servers configured: a configuration bug.
+pub const UPSTREAM_EMPTY: pingora::ErrorType = pingora::ErrorType::Custom("UpstreamEmpty");
+
+/// Whether `error` comes from the client side rather than ophan or an upstream.
+pub fn is_client_error(error: &pingora::Error) -> bool {
+    use pingora::{ErrorSource, ErrorType::HTTPStatus};
+
+    *error.esource() == ErrorSource::Downstream || matches!(error.etype(), HTTPStatus(code) if *code < 500)
+}
+
+/// Status answered for an error that ended the proxying, `0` when nothing can be sent:
+/// - `HTTPStatus` codes are propagated as-is, and a request shed at capacity is a `503`;
+/// - a missing or empty upstream is a configuration bug: `500`;
+/// - upstream timeouts are `504`, any other upstream error `502`;
+/// - a downstream read timeout is `408`, a closed connection gets nothing, any other
+///   downstream error `400`.
+pub fn failure_status(e: &pingora::Error) -> (u16, GatewayError) {
+    use pingora::ErrorSource;
+    use pingora::ErrorType::*;
+
+    match e.etype() {
+        HTTPStatus(code) => (
+            *code,
+            GatewayError::from(StatusCode::from_u16(*code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)),
+        ),
+        etype if *etype == AT_CAPACITY => (503, GatewayError::from(StatusCode::SERVICE_UNAVAILABLE)),
+        etype @ Custom(name) if *etype == UPSTREAM_NOT_FOUND || *etype == UPSTREAM_EMPTY => {
+            (500, GatewayError::explain(ErrorKind::InternalServerError, *name))
+        },
+        _ => match e.esource() {
+            ErrorSource::Upstream => match e.etype() {
+                ConnectTimedout | ReadTimedout | WriteTimedout => (504, GatewayError::new(ErrorKind::GatewayTimeout)),
+                _ => (502, GatewayError::new(ErrorKind::BadGateway)),
+            },
+            ErrorSource::Downstream => match e.etype() {
+                WriteError | ReadError | ConnectionClosed => (0, GatewayError::new(ErrorKind::BadRequest)),
+                ReadTimedout => (408, GatewayError::from(StatusCode::REQUEST_TIMEOUT)),
+                _ => (400, GatewayError::new(ErrorKind::BadRequest)),
+            },
+            ErrorSource::Internal | ErrorSource::Unset => (500, GatewayError::new(ErrorKind::InternalServerError)),
+        },
+    }
+}
+
 #[cold]
 pub fn build_error_body(error: &GatewayError, accept: Option<&[u8]>, request_id: &str) -> (StatusCode, Bytes, HeaderValue) {
     let status: StatusCode = error.kind.into();
@@ -412,4 +461,37 @@ macro_rules! bug {
             ),
         )
     }};
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use pingora::{Error, ErrorType};
+
+    #[test]
+    fn client_errors_are_not_server_errors() {
+        let closed = Error::explain(ErrorType::ConnectionClosed, "client went away").into_down();
+        assert!(is_client_error(&closed));
+        assert!(is_client_error(&Error::explain(ErrorType::HTTPStatus(413), "too large")));
+
+        assert!(!is_client_error(&Error::explain(ErrorType::HTTPStatus(503), "unavailable")));
+        assert!(!is_client_error(
+            &Error::explain(ErrorType::ConnectRefused, "upstream down").into_up()
+        ));
+        assert!(!is_client_error(&Error::new_str("internal")));
+    }
+
+    #[test]
+    fn failure_statuses() {
+        let status = |e: Box<Error>| failure_status(&e).0;
+        assert_eq!(status(Error::explain(ErrorType::HTTPStatus(503), "x")), 503);
+        assert_eq!(status(Error::explain(AT_CAPACITY, "x")), 503);
+        assert_eq!(status(Error::explain(UPSTREAM_EMPTY, "x")), 500);
+        assert_eq!(status(Error::explain(UPSTREAM_NOT_FOUND, "x")), 500);
+        assert_eq!(status(Error::explain(ErrorType::ConnectTimedout, "x").into_up()), 504);
+        assert_eq!(status(Error::explain(ErrorType::ConnectRefused, "x").into_up()), 502);
+        assert_eq!(status(Error::explain(ErrorType::ReadTimedout, "x").into_down()), 408);
+        assert_eq!(status(Error::explain(ErrorType::ConnectionClosed, "x").into_down()), 0);
+        assert_eq!(status(Error::new_str("internal")), 500);
+    }
 }

@@ -59,3 +59,9 @@ UPSTREAM_PR.md
 
 # Local feature planning document
 /NEW_FEATURES.md
+
+# black-box suite (tests/blackbox)
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

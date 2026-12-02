@@ -11,6 +11,7 @@ use http::HeaderValue;
 use pingora::protocols::TcpKeepalive;
 use pingora::upstreams::peer::{ALPN, HttpPeer};
 
+use crate::balancer::circuit::CircuitState;
 use crate::config::{NetworkProtocol, UpstreamAddress, UpstreamTlsConfig};
 
 /// How long a resolved host backend address is reused before resolving again.
@@ -54,6 +55,7 @@ pub struct Backend {
 
     weight: AtomicU32,
     healthy: AtomicBool,
+    pub circuit: CircuitState,
     check_successes: AtomicU32,
     check_failures: AtomicU32,
 
@@ -62,6 +64,9 @@ pub struct Backend {
     pub peer_template: ArcSwapOption<PeerTemplate>,
     /// `Host` header for host backends, with the port when it is not the scheme default.
     pub host_header: Option<HeaderValue>,
+    /// SNI and verified name when the upstream `tls` block sets none and the address is an IP,
+    /// such as the DNS name a discovered server was found under.
+    pub server_name: Option<String>,
 }
 
 #[derive(Debug)]
@@ -109,11 +114,13 @@ impl Backend {
             stats: BackendStats::default(),
             weight: AtomicU32::new(weight),
             healthy: AtomicBool::new(true),
+            circuit: CircuitState::default(),
             check_successes: AtomicU32::new(0),
             check_failures: AtomicU32::new(0),
             host_addr: None,
             peer_template: ArcSwapOption::empty(),
             host_header: None,
+            server_name: None,
         }
     }
 
@@ -218,6 +225,7 @@ impl Backend {
         let sni = match (self.tls.as_ref().and_then(|t| t.sni.as_deref()), host) {
             (Some(sni), _) => sni.to_string(),
             (None, Some(host)) if tls => host.sni_name().to_string(),
+            (None, None) if tls => self.server_name.clone().unwrap_or_default(),
             _ => String::new(),
         };
 

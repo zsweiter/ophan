@@ -31,6 +31,11 @@ jobs:
                   ENABLE_XDP: false
               run: cargo clippy --all-targets -- -D warnings
 
+            - name: Clippy (container build, without the upgrade feature)
+              env:
+                  ENABLE_XDP: false
+              run: cargo clippy -p ophan --no-default-features --all-targets -- -D warnings
+
     test:
         needs: lint
         strategy:
@@ -68,3 +73,8 @@ jobs:
               env:
                   ENABLE_XDP: false
               run: cargo test --all --exclude ophan-bpf --target ${{ matrix.target }}
+
+            - name: Test (container build, without the upgrade feature)
+              env:
+                  ENABLE_XDP: false
+              run: cargo test -p ophan --no-default-features --lib --target ${{ matrix.target }}

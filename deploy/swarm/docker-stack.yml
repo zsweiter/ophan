@@ -1,0 +1,74 @@
+# Ophan on Docker Swarm with zero-downtime rolling updates.
+#
+#   docker stack deploy -c deploy/swarm/docker-stack.yml edge
+#
+# Configs are immutable in Swarm: to change one, give it a new name (for example with a
+# version suffix) and redeploy; the tasks are replaced by a rolling update.
+version: "3.8"
+
+services:
+    ophan:
+        image: ghcr.io/zsweiter/ophan:0.2.0
+        command: ["-c", "/etc/ophan/master.conf"]
+        ports:
+            # Ingress mode lets the new task start next to the old one (order: start-first);
+            # with `mode: host` use `order: stop-first` and more than one node.
+            - target: 8080
+              published: 80
+              protocol: tcp
+              mode: ingress
+        configs:
+            - source: ophan_master_v1
+              target: /etc/ophan/master.conf
+            - source: ophan_gateway_v1
+              target: /etc/ophan/gateways/edge.conf
+        healthcheck:
+            test: ["CMD", "httpcheck", "http://localhost:9090/readyz"]
+            interval: 5s
+            timeout: 3s
+            retries: 3
+            start_period: 5s
+        # The access log goes to stdout, one line per request: without rotation the json-file
+        # driver keeps every line on the node's disk.
+        logging:
+            driver: json-file
+            options:
+                max-size: 10m
+                max-file: "3"
+        # drain_delay (5s) + timeout (20s) + runtime shutdown (up to 5s).
+        stop_grace_period: 35s
+        read_only: true
+        deploy:
+            replicas: 2
+            update_config:
+                order: start-first
+                parallelism: 1
+                delay: 5s
+                monitor: 15s
+                failure_action: rollback
+            rollback_config:
+                order: start-first
+                parallelism: 1
+            restart_policy:
+                condition: any
+                delay: 2s
+        networks: [edge]
+
+    api:
+        image: hashicorp/http-echo:1.0
+        command: ["-listen=:8080", "-text=hello from api"]
+        deploy:
+            replicas: 3
+            update_config:
+                order: start-first
+        networks: [edge]
+
+configs:
+    ophan_master_v1:
+        file: ./master.conf
+    ophan_gateway_v1:
+        file: ./gateway.conf
+
+networks:
+    edge:
+        driver: overlay

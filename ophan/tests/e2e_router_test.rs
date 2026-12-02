@@ -50,7 +50,7 @@ fn e2e_gateway_serves_requests() {
     user = "nobody"
     workers = "auto"
     pid = "/tmp/ophan-test.pid"
-    error_log = "/tmp/ophan-test.log"
+    logging {{ output = "/tmp/ophan-test.log" }}
     includes = "{gw}/test.conf"
 }}
 "#,

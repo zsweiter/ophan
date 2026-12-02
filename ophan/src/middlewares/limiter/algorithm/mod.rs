@@ -5,7 +5,7 @@ pub use sliding_window::SlidingWindow;
 pub use token_bucket::TokenBucket;
 
 /// Result of a rate limit check.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitResult {
     pub allowed: bool,
     pub remaining: u64,

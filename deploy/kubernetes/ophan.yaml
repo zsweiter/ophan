@@ -1,0 +1,188 @@
+# Ophan on Kubernetes / K3s: two replicas behind a Service, configuration in a ConfigMap
+# reloaded in place, probes on the admin listener and a drain on termination.
+#
+#   kubectl apply -f deploy/kubernetes/ophan.yaml
+#
+# The `api` upstream discovers the pods of the headless Service `api` by DNS; replace it
+# with your own services.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+    name: ophan-config
+    labels:
+        app.kubernetes.io/name: ophan
+data:
+    master.conf: |
+        master "ophan" {
+            workers  = "auto"
+            includes = "/etc/ophan/gateways/*.conf"
+
+            logging {
+                format = "json"
+                output = "stderr"
+                access_log { output = "stdout" }
+            }
+
+            admin {
+                listen = "0.0.0.0:9090"
+            }
+
+            shutdown {
+                drain_delay = "10s"
+                timeout     = "20s"
+            }
+
+            reload {
+                watch = "10s"
+            }
+
+            tracing {
+                propagate = ["w3c"]
+            }
+        }
+    gateway.conf: |
+        name = "edge"
+
+        listeners {
+            listener "http" {
+                address   = "0.0.0.0:8080"
+                protocols = ["http1", "http2"]
+            }
+        }
+
+        upstreams {
+            upstream "api" {
+                discovery {
+                    driver           = "dns"
+                    dns              = "api.default.svc.cluster.local:8080"
+                    refresh_interval = "5s"
+                }
+                health_check {
+                    path     = "/"
+                    interval = "5s"
+                }
+            }
+        }
+
+        routes {
+            route "/*" {
+                hosts   = ["*"]
+                backend = upstream("api")
+            }
+        }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: ophan
+    labels:
+        app.kubernetes.io/name: ophan
+spec:
+    replicas: 2
+    selector:
+        matchLabels:
+            app.kubernetes.io/name: ophan
+    strategy:
+        type: RollingUpdate
+        rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+    template:
+        metadata:
+            labels:
+                app.kubernetes.io/name: ophan
+        spec:
+            # drain_delay (10s) + timeout (20s) + runtime shutdown (up to 5s), with margin.
+            terminationGracePeriodSeconds: 45
+            securityContext:
+                runAsNonRoot: true
+                runAsUser: 65532
+                runAsGroup: 65532
+                seccompProfile:
+                    type: RuntimeDefault
+            containers:
+                - name: ophan
+                  image: ghcr.io/zsweiter/ophan:0.2.0
+                  args: ["-c", "/etc/ophan/master.conf"]
+                  ports:
+                      - name: http
+                        containerPort: 8080
+                      - name: admin
+                        containerPort: 9090
+                  startupProbe:
+                      httpGet: { path: /startupz, port: admin }
+                      periodSeconds: 1
+                      failureThreshold: 30
+                  readinessProbe:
+                      httpGet: { path: /readyz, port: admin }
+                      periodSeconds: 2
+                      failureThreshold: 1
+                  livenessProbe:
+                      httpGet: { path: /livez, port: admin }
+                      periodSeconds: 10
+                      failureThreshold: 3
+                  resources:
+                      requests: { cpu: 250m, memory: 64Mi }
+                      limits: { memory: 256Mi }
+                  securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                          drop: ["ALL"]
+                  volumeMounts:
+                      - name: config
+                        mountPath: /etc/ophan/master.conf
+                        subPath: master.conf
+                        readOnly: true
+                      - name: gateways
+                        mountPath: /etc/ophan/gateways
+                        readOnly: true
+            volumes:
+                # The gateways are mounted as a directory (not subPath) so ConfigMap updates reach
+                # the pod and `reload { watch }` applies them.
+                - name: config
+                  configMap:
+                      name: ophan-config
+                      items: [{ key: master.conf, path: master.conf }]
+                - name: gateways
+                  configMap:
+                      name: ophan-config
+                      items: [{ key: gateway.conf, path: gateway.conf }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+    name: ophan
+    labels:
+        app.kubernetes.io/name: ophan
+spec:
+    selector:
+        app.kubernetes.io/name: ophan
+    ports:
+        - name: http
+          port: 80
+          targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+    name: ophan-admin
+    labels:
+        app.kubernetes.io/name: ophan
+spec:
+    selector:
+        app.kubernetes.io/name: ophan
+    ports:
+        - name: admin
+          port: 9090
+          targetPort: admin
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+    name: ophan
+spec:
+    minAvailable: 1
+    selector:
+        matchLabels:
+            app.kubernetes.io/name: ophan

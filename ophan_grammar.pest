@@ -5,6 +5,7 @@ COMMENT = _{ "#" ~ (!"\n" ~ ANY)* }
 string_inner = @{ (!"\"" ~ ANY)* }
 string = ${ "\"" ~ string_inner ~ "\"" }
 number = @{ ASCII_DIGIT+ }
+decimal = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
 octal = @{ ASCII_DIGIT+ }
 boolean = @{ "true" | "false" }
 identifier = @{ (ASCII_ALPHANUMERIC | "_" | "-")+ }
@@ -24,8 +25,13 @@ array = { "[" ~ (value ~ ("," ~ value)* ~ ","?)? ~ "]" }
 inline_object = { "{" ~ (inline_kv ~ ("," ~ inline_kv)* ~ ","?)? ~ "}" | "{" ~ "}" }
 inline_kv = { (identifier | string) ~ "=" ~ value }
 
-// Environment variable reference
-env = { "env" ~ "(" ~ string ~ ")" }
+// Secret sources: env("NAME"[, format]) and file("path"[, format])
+env = { "env" ~ "(" ~ string ~ ("," ~ identifier)? ~ ")" }
+file = { "file" ~ "(" ~ string ~ ("," ~ identifier)? ~ ")" }
+secret = _{ env | file | string }
+
+// A block skipped whole, so an obsolete one gets a precise error
+braced = _{ "{" ~ (string | braced | (!("{" | "}" | "\"") ~ ANY))* ~ "}" }
 
 // Key-value assignment
 key_value = { identifier ~ "=" ~ value }
@@ -36,17 +42,64 @@ gateway_file = { SOI ~ gateway_body* ~ EOI }
 
 // ========== MASTER BLOCK ==========
 master_block = { "master" ~ string ~ "{" ~ master_entry* ~ "}" }
-master_entry = _{ master_user | master_workers | master_pid | master_error_log | master_includes | metrics_block }
+master_entry = _{
+    master_user
+  | master_workers
+  | master_pid
+  | master_max_open_files
+  | master_error_log
+  | master_includes
+  | metrics_block
+  | log_block
+  | admin_block
+  | shutdown_block
+  | reload_block
+  | tracing_block
+}
 master_user = { "user" ~ "=" ~ string }
 master_workers = { "workers" ~ "=" ~ ( string | number ) }
 master_pid = { "pid" ~ "=" ~ string }
-master_error_log = { "error_log" ~ "=" ~ string }
+master_max_open_files = { "max_open_files" ~ "=" ~ number }
 master_includes = { "includes" ~ "=" ~ string }
 
-metrics_block = { "metrics" ~ "{" ~ metrics_entry* ~ "}" }
-metrics_entry = _{ metrics_listen | metrics_path }
-metrics_listen = { "listen" ~ "=" ~ string }
-metrics_path = { "path" ~ "=" ~ string }
+// Removed in 0.2: kept only to report how to migrate.
+master_error_log = { "error_log" ~ "=" ~ string }
+metrics_block = { "metrics" ~ "{" ~ (!"}" ~ ANY)* ~ "}" }
+
+log_block = { "logging" ~ "{" ~ log_entry* ~ "}" }
+log_entry = _{ log_format | log_level | log_output | access_log_block }
+log_format = { "format" ~ "=" ~ string }
+log_level = { "level" ~ "=" ~ string }
+log_output = { "output" ~ "=" ~ string }
+
+access_log_block = { "access_log" ~ "{" ~ access_log_entry* ~ "}" }
+access_log_entry = _{ access_log_enabled | access_log_output }
+access_log_enabled = { "enabled" ~ "=" ~ boolean }
+access_log_output = { "output" ~ "=" ~ string }
+
+admin_block = { "admin" ~ "{" ~ admin_entry* ~ "}" }
+admin_entry = _{ admin_listen | admin_metrics | admin_health }
+admin_listen = { "listen" ~ "=" ~ string }
+admin_metrics = { "metrics" ~ "=" ~ (boolean | string) }
+admin_health = { "health" ~ "=" ~ (boolean | string) }
+
+shutdown_block = { "shutdown" ~ "{" ~ shutdown_entry* ~ "}" }
+shutdown_entry = _{ shutdown_drain_delay | shutdown_timeout }
+shutdown_drain_delay = { "drain_delay" ~ "=" ~ (duration | string) }
+shutdown_timeout = { "timeout" ~ "=" ~ (duration | string) }
+
+reload_block = { "reload" ~ "{" ~ reload_entry* ~ "}" }
+reload_entry = _{ reload_watch }
+reload_watch = { "watch" ~ "=" ~ (duration | boolean | string) }
+
+tracing_block = { "tracing" ~ "{" ~ tracing_entry* ~ "}" }
+tracing_entry = _{ tracing_propagate | otlp_block }
+tracing_propagate = { "propagate" ~ "=" ~ array }
+
+otlp_block = { "otlp" ~ "{" ~ otlp_entry* ~ "}" }
+otlp_entry = _{ otlp_endpoint | otlp_sample }
+otlp_endpoint = { "endpoint" ~ "=" ~ string }
+otlp_sample = { "sample" ~ "=" ~ decimal }
 
 // ========== GATEWAY BODY ==========
 gateway_body = _{
@@ -91,7 +144,7 @@ trusted_on_untrusted  = { "on_untrusted" ~ "=" ~ string }
 trusted_require_header = { "require_header" ~ "{" ~ require_header_entry* ~ "}" }
 require_header_entry   = _{ require_header_name | require_header_value }
 require_header_name    = { "name" ~ "=" ~ string }
-require_header_value   = { "value" ~ "=" ~ string }
+require_header_value   = { "value" ~ "=" ~ secret }
 
 ssl_block = { ("ssl" | "tls") ~ "{" ~ ssl_entry* ~ "}" }
 ssl_entry = _{ ssl_cert | ssl_key | ssl_client_ca | ssl_versions | ssl_client_auth | ssl_ciphers }
@@ -103,14 +156,16 @@ ssl_client_auth = { "client_auth" ~ "=" ~ string }
 ssl_ciphers = { "ciphers" ~ "=" ~ array }
 
 limits_block = { "limits" ~ "{" ~ limits_entry* ~ "}" }
-limits_entry = _{ limits_connections | limits_request_size }
+limits_entry = _{ limits_connections | limits_request_size | limits_header_size }
 limits_connections = { "connections" ~ "=" ~ number }
-limits_request_size = { "request_size" ~ "=" ~ size }
+limits_request_size = { "request_size" ~ "=" ~ (size | string) }
+limits_header_size = { "header_size" ~ "=" ~ (size | string) }
 
 listener_timeouts_block = { "timeouts" ~ "{" ~ listener_timeout_entry* ~ "}" }
-listener_timeout_entry = _{ listener_timeout_idle | listener_timeout_keepalive }
+listener_timeout_entry = _{ listener_timeout_idle | listener_timeout_keepalive | listener_timeout_header }
 listener_timeout_idle = { "idle" ~ "=" ~ value }
 listener_timeout_keepalive = { "keepalive" ~ "=" ~ value }
+listener_timeout_header = { "header" ~ "=" ~ value }
 
 // Deprecated: superseded by `firewall` and `trusted_proxies` inside each listener.
 network_policy_block = { "network_policy" ~ "{" ~ network_entry* ~ "}" }
@@ -124,7 +179,22 @@ tp_policy            = { "policy" ~ "=" ~ string }
 // ========== UPSTREAMS ==========
 upstreams_block = { "upstreams" ~ "{" ~ upstream_def* ~ "}" }
 upstream_def = { "upstream" ~ string ~ "{" ~ upstream_body* ~ "}" }
-upstream_body = _{ servers_assignment | load_balance_assignment | health_check_assignment | upstream_tls_block }
+upstream_body = _{ servers_assignment | load_balance_assignment | health_check_block | health_check_assignment | upstream_tls_block | discovery_block | circuit_breaker_block }
+
+circuit_breaker_block = { "circuit_breaker" ~ "{" ~ circuit_breaker_entry* ~ "}" }
+circuit_breaker_entry = _{ cb_consecutive_failures | cb_failure_statuses | cb_ejection_time | cb_max_ejection_time | cb_max_ejection_percent | cb_max_requests }
+cb_consecutive_failures = { "consecutive_failures" ~ "=" ~ number }
+cb_failure_statuses = { "failure_statuses" ~ "=" ~ array }
+cb_ejection_time = { "ejection_time" ~ "=" ~ (duration | string) }
+cb_max_ejection_time = { "max_ejection_time" ~ "=" ~ (duration | string) }
+cb_max_ejection_percent = { "max_ejection_percent" ~ "=" ~ number }
+cb_max_requests = { "max_requests" ~ "=" ~ number }
+
+discovery_block = { "discovery" ~ "{" ~ discovery_entry* ~ "}" }
+discovery_entry = _{ discovery_driver | discovery_dns | discovery_refresh_interval }
+discovery_driver = { "driver" ~ "=" ~ string }
+discovery_dns = { "dns" ~ "=" ~ string }
+discovery_refresh_interval = { "refresh_interval" ~ "=" ~ (duration | string) }
 
 upstream_tls_block = { "tls" ~ "{" ~ upstream_tls_entry* ~ "}" }
 upstream_tls_entry = _{ upstream_tls_sni | upstream_tls_verify | upstream_tls_ca | upstream_tls_cert | upstream_tls_key | upstream_tls_versions }
@@ -139,6 +209,7 @@ servers_assignment = { ("static_servers" | "servers") ~ "=" ~ servers_value }
 servers_value = { array | inline_object | string }
 
 load_balance_assignment = { ("balance_strategy" | "load_balance") ~ "=" ~ string }
+health_check_block = { "health_check" ~ "{" ~ key_value* ~ "}" }
 health_check_assignment = { "health_check" ~ "=" ~ inline_object }
 
 // ========== ROUTES ==========
@@ -150,8 +221,8 @@ route_body = _{
     backend_assignment
   | route_policies_block
   | rewrite_block
-  | inbound_headers_block
-  | outbound_headers_block
+  | headers_block
+  | legacy_headers_block
   | timeouts_block
   | streaming_block
   | route_hosts
@@ -195,29 +266,25 @@ route_policy_entry = _{
 
 policy_off = { identifier ~ "=" ~ "off" ~ !(ASCII_ALPHANUMERIC | "_" | "-") }
 policy_direct = { identifier ~ "=" ~ string }
-policy_extends = { identifier ~ "extends" ~ string ~ "{" ~ (sources_block | refresh_block | key_value)* ~ "}" }
+policy_extends = { identifier ~ "extends" ~ string ~ "{" ~ (sources_block | refresh_block | auth_client_secret | key_value)* ~ "}" }
 policy_local_block = { identifier ~ "{" ~ policy_local_body* ~ "}" }
-policy_local_body = _{ sources_block | refresh_block | rules_block | key_value }
+policy_local_body = _{ sources_block | refresh_block | rules_block | auth_client_secret | key_value }
 
 rewrite_block = { "rewrite" ~ "{" ~ rewrite_directive* ~ "}" }
-rewrite_directive = _{ rewrite_strip_prefix | rewrite_strip_suffix | rewrite_replace | rewrite_trailing_slash }
+rewrite_directive = _{ rewrite_path | rewrite_strip_prefix | rewrite_strip_suffix | rewrite_replace | rewrite_replace_legacy | rewrite_trailing_slash }
+rewrite_path = { "path" ~ "="? ~ string }
 rewrite_strip_prefix = { "strip_prefix" ~ "="? ~ string }
 rewrite_strip_suffix = { "strip_suffix" ~ "="? ~ string }
-rewrite_replace = { "replace" ~ "="? ~ string ~ "->" ~ string }
+rewrite_replace = { "replace" ~ "{" ~ rewrite_replace_rule* ~ "}" }
+rewrite_replace_rule = { string ~ "=" ~ string }
+rewrite_replace_legacy = { "replace" ~ "="? ~ string ~ "->" ~ string }
 rewrite_trailing_slash = { "trailing_slash" ~ "="? ~ string }
 
-// Inbound headers block
-inbound_headers_block = { "inbound_headers" ~ "{" ~ headers_entry* ~ "}" }
-outbound_headers_block = { "outbound_headers" ~ "{" ~ headers_entry* ~ "}" }
-headers_entry = _{ headers_add | headers_set | headers_remove | headers_to_upstream | headers_from_upstream }
-headers_add = { "add" ~ "=" ~ inline_object }
-headers_set = { "set" ~ "=" ~ inline_object }
-headers_remove = { "remove" ~ "=" ~ array }
-headers_to_upstream = { "to_upstream" ~ "{" ~ headers_direction_entry* ~ "}" }
-headers_from_upstream = { "from_upstream" ~ "{" ~ headers_direction_entry* ~ "}" }
-headers_direction_entry = _{ headers_direction_set | headers_direction_remove | headers_to_upstream | headers_from_upstream }
-headers_direction_set = { "set" ~ "=" ~ inline_object }
-headers_direction_remove = { "remove" ~ "=" ~ array }
+// Header block: one block per stage of the exchange
+headers_block = { "headers" ~ "{" ~ headers_stage* ~ "}" }
+headers_stage = { identifier ~ "{" ~ headers_op* ~ "}" }
+headers_op = { identifier ~ "=" ~ value }
+legacy_headers_block = { ("inbound_headers" | "outbound_headers") ~ braced }
 
 // ========== GLOBAL POLICIES ==========
 policy_block = { "policy" ~ policy_type ~ string ~ "{" ~ policy_body* ~ "}" }
@@ -228,15 +295,17 @@ policy_body = _{ sources_block | refresh_block | rules_block | auth_field | waf_
 auth_field = _{ auth_issuer | auth_client_id | auth_client_secret | auth_audience | auth_dpop_proof | auth_exclude_paths | auth_mode }
 auth_issuer = { "issuer" ~ "=" ~ string }
 auth_client_id = { "client_id" ~ "=" ~ string }
-auth_client_secret = { "client_secret" ~ "=" ~ (env | string) }
+auth_client_secret = { "client_secret" ~ "=" ~ secret }
 auth_audience = { "audience" ~ "=" ~ string }
 auth_dpop_proof = { "dpop_proof" ~ "=" ~ string }
 auth_exclude_paths = { "exclude_paths" ~ "=" ~ array }
 
 // Auth mode block (JWKS configuration)
 auth_mode = { "mode" ~ string ~ "{" ~ auth_mode_body* ~ "}" }
-auth_mode_body = _{ auth_mode_uri | auth_mode_ttl | auth_mode_algorithms }
-auth_mode_uri = { "uri" ~ "=" ~ string }
+auth_mode_body = _{ auth_mode_uri | auth_mode_ttl | auth_mode_algorithms | auth_mode_key | auth_mode_alg }
+auth_mode_uri = { ("uri" | "discovery_url") ~ "=" ~ string }
+auth_mode_key = { "key" ~ "=" ~ secret }
+auth_mode_alg = { "alg" ~ "=" ~ string }
 auth_mode_ttl = { "ttl" ~ "=" ~ duration }
 auth_mode_algorithms = { "algorithms" ~ "=" ~ array }
 
@@ -244,7 +313,7 @@ auth_mode_algorithms = { "algorithms" ~ "=" ~ array }
 waf_field = _{ waf_mode | waf_ruleset | waf_max_body_size | waf_anomaly_threshold | waf_exclude_paths }
 waf_mode = { "mode" ~ "=" ~ string }
 waf_ruleset = { "ruleset" ~ "=" ~ string }
-waf_max_body_size = { "max_body_size" ~ "=" ~ size }
+waf_max_body_size = { "max_body_size" ~ "=" ~ (size | string) }
 waf_anomaly_threshold = { "anomaly_threshold" ~ "=" ~ number }
 waf_exclude_paths = { "exclude_paths" ~ "=" ~ array }
 
@@ -259,12 +328,13 @@ cors_expose_headers = { "expose_headers" ~ "=" ~ array }
 cors_exclude_paths = { "exclude_paths" ~ "=" ~ array }
 
 // Limiter fields
-limiter_field = _{ limiter_rate | limiter_burst | limiter_strategy | limiter_identifier | limiter_exclude_paths }
+limiter_field = _{ limiter_rate | limiter_burst | limiter_strategy | limiter_identifier | limiter_exclude_paths | limiter_key_seed }
 limiter_rate = { "rate" ~ "=" ~ value }
 limiter_burst = { "burst" ~ "=" ~ number }
 limiter_strategy = { "strategy" ~ "=" ~ string }
 limiter_identifier = { "identifier" ~ "=" ~ string }
 limiter_exclude_paths = { "exclude_paths" ~ "=" ~ array }
+limiter_key_seed = { "key_seed" ~ "=" ~ secret }
 
 // Helmet fields
 helmet_field = _{ helmet_target | helmet_level }

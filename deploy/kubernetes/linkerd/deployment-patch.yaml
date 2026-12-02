@@ -1,0 +1,13 @@
+# Meshes the ophan Deployment of deploy/kubernetes/ophan.yaml:
+#
+#   kubectl patch deployment ophan --patch-file deploy/kubernetes/linkerd/deployment-patch.yaml
+spec:
+    template:
+        metadata:
+            annotations:
+                linkerd.io/inject: enabled
+                # Client traffic reaches ophan straight from the load balancer, not through the
+                # mesh, and the admin port is scraped by Prometheus outside it.
+                config.linkerd.io/skip-inbound-ports: "8080,9090"
+                # The proxy keeps running while ophan drains: drain_delay + timeout of master.conf.
+                config.alpha.linkerd.io/proxy-wait-before-exit-seconds: "30"

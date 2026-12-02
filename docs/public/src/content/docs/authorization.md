@@ -15,8 +15,8 @@ Ophan currently handles **authentication** (who you are) at the edge. A **fine-g
 
 | Layer      | Status                                          |
 | ---------- | ----------------------------------------------- |
-| Authentication (JWT, OAuth2, HMAC) | <span class="status-badge badge-dev">In development</span> |
-| Edge token validation + claim propagation | <span class="status-badge badge-dev">In development</span> |
+| Authentication (JWT, OAuth2, HMAC) | <span class="status-badge badge-stable">Available</span> |
+| Edge token validation + claim propagation | <span class="status-badge badge-stable">Available</span> |
 | Authorization (RBAC / ABAC) | <span class="status-badge badge-planned">Planned</span> |
 
 Authentication produces a set of verified claims (`sub`, `scope`, custom `extra_data`) that are propagated upstream. Authorization will use those same claims — plus request context — to decide whether a caller may perform an action.

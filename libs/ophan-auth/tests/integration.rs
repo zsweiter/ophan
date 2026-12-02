@@ -17,9 +17,9 @@ const TEST_AUD: &str = "https://audience.example.com";
 
 fn make_claims() -> Claims {
     Claims {
-        sub: "user-42".into(),
+        sub: Some("user-42".into()),
         exp: 9_999_999_999,
-        iat: 1_000_000_000,
+        iat: Some(1_000_000_000),
         nbf: Some(1_000_000_000),
         iss: Some(TEST_ISS.into()),
         aud: Some(vec![TEST_AUD.into()]),
@@ -88,7 +88,7 @@ async fn test_authenticate_static_key_success() {
         )
         .await;
     let claims = result.expect("static key authentication should succeed");
-    assert_eq!(claims.sub, "user-42");
+    assert_eq!(claims.sub.as_deref(), Some("user-42"));
     assert_eq!(claims.iss.as_deref(), Some(TEST_ISS));
     assert_eq!(claims.aud, Some(vec![TEST_AUD.to_string()]));
 }
@@ -265,6 +265,7 @@ async fn test_refresh_session_disabled() {
             client_id: "test-client".into(),
             client_secret: None,
             token_endpoint: None,
+            discovery_url: None,
             refresh_flow_enabled: false,
         }),
         auth_mode: AuthMode::Static {
@@ -352,7 +353,7 @@ async fn test_jwks_direct_success() {
         )
         .await;
     let claims = result.expect("JWKS direct auth should succeed");
-    assert_eq!(claims.sub, "user-42");
+    assert_eq!(claims.sub.as_deref(), Some("user-42"));
 }
 
 #[tokio::test]
@@ -604,7 +605,7 @@ async fn test_oidc_success() {
         )
         .await;
     let claims = result.expect("OIDC auth should succeed");
-    assert_eq!(claims.sub, "user-42");
+    assert_eq!(claims.sub.as_deref(), Some("user-42"));
 }
 
 #[tokio::test]
@@ -773,6 +774,7 @@ async fn test_refresh_session_success() {
             client_id: "test-client".into(),
             client_secret: Some("test-secret".into()),
             token_endpoint: Some(token_endpoint),
+            discovery_url: None,
             refresh_flow_enabled: true,
         }),
         auth_mode: AuthMode::Static {
@@ -786,10 +788,57 @@ async fn test_refresh_session_success() {
     let service = make_service();
     let result = service.refresh_session(&config, "old-refresh-token", None).await;
     let refreshed = result.expect("refresh should succeed");
-    assert_eq!(refreshed.claims.sub, "user-42");
+    assert_eq!(refreshed.claims.sub.as_deref(), Some("user-42"));
     assert_eq!(refreshed.response.access_token, new_access_token);
     assert_eq!(refreshed.response.expires_in, 3600);
     assert_eq!(refreshed.response.refresh_token.as_deref(), Some("new-refresh-token"));
+}
+
+#[tokio::test]
+async fn test_refresh_session_finds_the_token_endpoint_in_the_issuer_discovery() {
+    let server = httpmock::MockServer::start();
+    let new_access_token = sign_hs256(&make_claims(), TEST_SECRET, TEST_KID);
+
+    server.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/.well-known/openid-configuration");
+        then.status(200).json_body(serde_json::json!({
+            "issuer": server.base_url(),
+            "jwks_uri": server.url("/jwks"),
+            "token_endpoint": server.url("/oauth/token"),
+        }));
+    });
+    let token = server.mock(|when, then| {
+        when.method(httpmock::Method::POST).path("/oauth/token");
+        then.status(200).json_body(serde_json::json!({
+            "access_token": new_access_token,
+            "token_type": "Bearer",
+            "expires_in": 3600
+        }));
+    });
+
+    let config = AuthConfig {
+        validator: make_validator_config(),
+        oauth_client: Some(OAuthClientConfig {
+            client_id: "test-client".into(),
+            client_secret: None,
+            token_endpoint: None,
+            discovery_url: Some(server.url("/.well-known/openid-configuration")),
+            refresh_flow_enabled: true,
+        }),
+        auth_mode: AuthMode::Static {
+            key: Arc::new(DecodingKey::from_secret(TEST_SECRET)),
+            algorithm: HmacAlg::HS256,
+        },
+        dpop_policy: DpopPolicy::Auto,
+        key_cache_ttl: None,
+    };
+
+    let refreshed = make_service()
+        .refresh_session(&config, "refresh-token", None)
+        .await
+        .expect("refresh should succeed");
+    assert_eq!(refreshed.response.access_token, new_access_token);
+    token.assert();
 }
 
 #[tokio::test]
@@ -799,7 +848,7 @@ async fn test_refresh_session_provider_error() {
 
     server.mock(|when, then| {
         when.method(httpmock::Method::POST).path("/token");
-        then.status(401).body("invalid_grant");
+        then.status(401).json_body(serde_json::json!({ "error": "invalid_client" }));
     });
 
     let config = AuthConfig {
@@ -808,6 +857,7 @@ async fn test_refresh_session_provider_error() {
             client_id: "test-client".into(),
             client_secret: Some("test-secret".into()),
             token_endpoint: Some(token_endpoint),
+            discovery_url: None,
             refresh_flow_enabled: true,
         }),
         auth_mode: AuthMode::Static {
@@ -820,7 +870,47 @@ async fn test_refresh_session_provider_error() {
 
     let service = make_service();
     let result = service.refresh_session(&config, "expired-refresh-token", None).await;
-    assert!(matches!(result.as_ref().map_err(Error::resolve), Err(Error::Transport(_))));
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err.resolve(), Error::ProviderStatus(s) if s == "401 invalid_client"),
+        "{err}"
+    );
+    assert_eq!(err.status_code(), 502);
+}
+
+#[tokio::test]
+async fn test_rejected_refresh_token_is_401() {
+    let server = httpmock::MockServer::start();
+    server.mock(|when, then| {
+        when.method(httpmock::Method::POST).path("/token");
+        then.status(400).json_body(serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": "refresh token expired"
+        }));
+    });
+
+    let service = make_service();
+    let config = refresh_config(server.url("/token"));
+
+    let err = service.refresh_session(&config, "expired-refresh-token", None).await.unwrap_err();
+    assert!(matches!(err.resolve(), Error::RefreshRejected), "{err}");
+    assert_eq!(err.status_code(), 401);
+}
+
+#[tokio::test]
+async fn test_provider_error_without_oauth_body_is_502() {
+    let server = httpmock::MockServer::start();
+    server.mock(|when, then| {
+        when.method(httpmock::Method::POST).path("/token");
+        then.status(503).body("maintenance");
+    });
+
+    let service = make_service();
+    let config = refresh_config(server.url("/token"));
+
+    let err = service.refresh_session(&config, "refresh-token", None).await.unwrap_err();
+    assert!(matches!(err.resolve(), Error::ProviderStatus(s) if s == "503"), "{err}");
+    assert_eq!(err.status_code(), 502);
 }
 
 // -----------------------------------------------------------------------
@@ -1195,7 +1285,7 @@ async fn test_concurrent_refreshes_are_coalesced() {
 
     for task in tasks {
         let refreshed = task.await.unwrap().expect("every coalesced refresh must succeed");
-        assert_eq!(refreshed.claims.sub, "user-42");
+        assert_eq!(refreshed.claims.sub.as_deref(), Some("user-42"));
         assert_eq!(refreshed.response.refresh_token.as_deref(), Some("rotated-refresh-token"));
         assert_eq!(refreshed.response.refresh_expires_in, Some(1800));
     }
@@ -1211,7 +1301,7 @@ async fn test_failed_refresh_is_not_retried_immediately() {
     let server = httpmock::MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(httpmock::Method::POST).path("/token");
-        then.status(400).body("invalid_grant");
+        then.status(400).json_body(serde_json::json!({ "error": "invalid_grant" }));
     });
 
     let service = make_service();
@@ -1219,7 +1309,7 @@ async fn test_failed_refresh_is_not_retried_immediately() {
 
     for _ in 0..5 {
         let result = service.refresh_session(&config, "bad-refresh-token", None).await;
-        assert!(matches!(result.as_ref().map_err(Error::resolve), Err(Error::Transport(_))));
+        assert!(matches!(result.as_ref().map_err(Error::resolve), Err(Error::RefreshRejected)));
     }
     mock.assert_calls(1);
 }
@@ -1273,7 +1363,7 @@ async fn test_opaque_refreshed_access_token_uses_id_token_claims() {
     let config = refresh_config(server.url("/token"));
 
     let refreshed = service.refresh_session(&config, "with-id-token", None).await.expect("id_token claims must be used");
-    assert_eq!(refreshed.claims.sub, "user-42");
+    assert_eq!(refreshed.claims.sub.as_deref(), Some("user-42"));
     assert_eq!(refreshed.response.access_token, "opaque-access-token");
 
     let result = service.refresh_session(&config, "without-id-token", None).await;
@@ -1320,7 +1410,7 @@ async fn test_validation_cache_distinguishes_tokens() {
     };
 
     let mut other = make_claims();
-    other.sub = "user-43".into();
+    other.sub = Some("user-43".into());
 
     let token_a = sign_hs256(&make_claims(), TEST_SECRET, TEST_KID);
     let token_b = sign_hs256(&other, TEST_SECRET, TEST_KID);

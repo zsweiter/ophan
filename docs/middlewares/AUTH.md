@@ -29,28 +29,35 @@ The minimal configuration is intended for standard OIDC deployments where the id
 policy auth "default" {
     issuer = "https://auth.example.com"
     audience = "api"
+
+    # Only for the refresh flow; validating tokens needs neither.
+    # Omit client_secret for a public client.
     client_id = "edge"
+    client_secret = env("OPHAN_CLIENT_SECRET")
 
+    # mode is a block. Without one, the policy uses OIDC discovery.
     mode "jwks" {
-        # Optional. If omitted, the JWKS URI is derived from the issuer.
-        uri = "http://localhost:4040/v1/oauth/.well-known/jwks.json"
-
-        ttl = "1h"
+        # Required.
         algorithms = ["RS256", "ES256"]
+
+        # Optional. If omitted, <issuer>/.well-known/jwks.json.
+        uri = "http://localhost:4040/v1/oauth/.well-known/jwks.json"
+        ttl = "1h"
     }
 
-    # Alternative: use OIDC Discovery explicitly.
+    # Alternative: OIDC Discovery, the default. Both fields are optional;
+    # discovery_url defaults to <issuer>/.well-known/openid-configuration.
     #
     # mode "oidc" {
     #     discovery_url = "unix:///var/run/auth.sock/.well-known/openid-configuration"
     #     ttl = "1h"
     # }
 
-    # Alternative: use a statically configured signing key.
+    # Alternative: a shared HMAC key. Both fields are required.
     #
     # mode "static" {
-    #     key = env("JWT_SECRET_KEY")
-    #     alg = "HS256"
+    #     key = env("JWT_SECRET_KEY")   # base64 by default, standard or URL-safe
+    #     alg = "HS256"                 # HS256 | HS384 | HS512
     # }
 
     # DPoP enforcement:
@@ -74,9 +81,14 @@ policy auth "default" {
         }
     }
 
+    # The block turns the refresh flow on; it needs client_id.
     refresh {
-        enabled = false
-        endpoint = "http://localhost:4040/v1/oauth/token"
+        # Optional. Defaults to true.
+        # enabled = false
+
+        # Optional. Defaults to the token_endpoint of the discovery document:
+        # the oidc discovery_url, or <issuer>/.well-known/openid-configuration.
+        # endpoint = "http://localhost:4040/v1/oauth/token"
 
         sources {
             cookie {
@@ -146,7 +158,7 @@ requires an `Authorization` header using the `Bearer` scheme.
 The authentication policy can obtain signing keys in different ways:
 
 - **JWKS** — retrieve signing keys from a configured JWKS endpoint.
-- **OIDC** — use OIDC Discovery to locate the provider's JWKS endpoint and other metadata.
+- **OIDC** — use OIDC Discovery to locate the provider's JWKS endpoint. The discovery document only needs `issuer` and `jwks_uri`.
 - **Static** — use a statically configured signing key.
 
 JWKS and OIDC modes support key caching to avoid fetching signing keys on every request.
@@ -161,11 +173,21 @@ dpop_proof = "required"
 
 When DPoP is required, requests must provide a valid DPoP proof and the proof must be consistent with the key binding in the access token.
 
+### Client credentials
+
+`client_id` and `client_secret` are only used by the refresh flow: the gateway presents them to the token endpoint, and the refreshed `id_token` must have `client_id` as its audience. A policy that only validates access tokens needs neither. A `refresh` block without `client_id` is rejected; without `client_secret` the gateway acts as a public client.
+
+### Secrets
+
+`client_secret` (in the policy, in `auth extends` and in a route's inline `auth { }`) and the `static` key accept `env("NAME")` and `file("path")`. If `NAME` is not set, the value is read from the file whose path is in `NAME_FILE`, as Docker and Kubernetes mount secrets; `env("NAME_FILE")` reads that file directly, and `file()` reads the path as written. Both take an optional format: `utf8` (the default; a trailing newline is removed), `base64` (standard or URL-safe, padding optional, whitespace ignored) or `base64url`. The `static` key is read as base64 unless it names another format. Setting both `NAME` and `NAME_FILE`, a missing variable or file, an empty secret, an unknown format, or a `client_secret` that does not decode to UTF-8 fail when the configuration loads.
+
 ### Token refresh
 
-The `refresh` block configures automatic access-token refresh using a refresh token.
+The `refresh` block configures automatic access-token refresh using a refresh token. The token endpoint is `refresh.endpoint`, or the `token_endpoint` of the discovery document.
 
-The refreshed tokens can be injected into response headers, cookies, or other supported destinations. This allows the gateway to support different client architectures, such as browser applications using secure cookies and mobile clients using response headers.
+The refreshed tokens are injected into the response, as headers or cookies, so the client carries them on the next request: browser applications keep both tokens in `HttpOnly` cookies, and mobile apps read them from response headers and store them securely. Cookies default to `path = "/"`, `secure = true`, `http_only = true` and `same_site = "Strict"`; `same_site = "None"` requires `secure = true`. Tokens are injected only on requests that triggered a refresh, and the refresh token only when the provider rotates it.
+
+A refresh token rejected by the provider (`invalid_grant`) answers `401`; any other provider failure answers `502`.
 
 ### Path exclusions
 

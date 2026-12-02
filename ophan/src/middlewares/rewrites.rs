@@ -21,7 +21,44 @@
 
 use ahash::AHashMap;
 use regex::{Error as RegexError, Regex, RegexSet};
-use std::{borrow::Cow, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr, sync::Arc};
+
+use crate::routing::params::{ParamSpans, ParamTemplate};
+
+/// A rewrite rule that cannot be built.
+#[derive(Debug)]
+pub enum RewriteError {
+    Regex(RegexError),
+    /// `$n` used where the rule has no such capture: exact rules have none, prefix and
+    /// suffix rules only `$1`, the part of the path the `*` matched.
+    Capture {
+        from: String,
+        to: String,
+    },
+    /// A target that is not a valid URI path, whatever the captured values.
+    Target {
+        to: String,
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for RewriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Regex(e) => write!(f, "invalid regex: {e}"),
+            Self::Capture { from, to } => write!(f, "replace \"{from}\" -> \"{to}\": only \"*\" rules capture, as $1"),
+            Self::Target { to, reason } => write!(f, "target \"{to}\" {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for RewriteError {}
+
+impl From<RegexError> for RewriteError {
+    fn from(e: RegexError) -> Self {
+        Self::Regex(e)
+    }
+}
 
 /// Action to take regarding a trailing slash on the final rewritten path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,9 +77,9 @@ impl FromStr for TrailingSlashAction {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "always" => Ok(Self::Always),
-            "never" => Ok(Self::Never),
-            "ignore" => Ok(Self::Ignore),
+            "ensure" | "always" => Ok(Self::Always),
+            "strip" | "never" => Ok(Self::Never),
+            "keep" | "ignore" => Ok(Self::Ignore),
             _ => Err(()),
         }
     }
@@ -52,9 +89,168 @@ impl FromStr for TrailingSlashAction {
 #[derive(Debug, Clone, Default)]
 struct CompactNode {
     /// Optional rewrite rule that ends at this node: `(priority, replacement)`.
-    rule: Option<(u32, Box<str>)>,
+    rule: Option<(u32, Replacement)>,
     /// Outgoing edges: `(byte, child_node_index)`.
     children: Vec<(u8, u32)>,
+}
+
+/// A piece of a replacement: literal text, with `$$` already read as `$`, or a group
+/// referenced as `$n` or `${n}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Text(Box<str>),
+    Group(usize),
+}
+
+/// Splits a replacement into its pieces. A `$` not followed by `$`, a digit or `{digits}`
+/// is literal text.
+fn pieces(to: &str) -> Vec<Piece> {
+    let bytes = to.as_bytes();
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'$') {
+                text.push('$');
+                i += 2;
+                continue;
+            }
+
+            let braced = bytes.get(i + 1) == Some(&b'{');
+            let start = i + 1 + usize::from(braced);
+            let end = start + bytes[start..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let closed = !braced || bytes.get(end) == Some(&b'}');
+            if end > start
+                && closed
+                && let Ok(group) = to[start..end].parse()
+            {
+                if !text.is_empty() {
+                    out.push(Piece::Text(std::mem::take(&mut text).into_boxed_str()));
+                }
+                out.push(Piece::Group(group));
+                i = end + usize::from(braced);
+                continue;
+            }
+        }
+
+        let ch = to[i..].chars().next().unwrap_or_default();
+        text.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !text.is_empty() {
+        out.push(Piece::Text(text.into_boxed_str()));
+    }
+    out
+}
+
+fn groups(pieces: &[Piece]) -> impl Iterator<Item = usize> + '_ {
+    pieces.iter().filter_map(|piece| match piece {
+        Piece::Group(group) => Some(*group),
+        Piece::Text(_) => None,
+    })
+}
+
+/// Checks that `target`, with its references filled by a sample value, is a URI path with
+/// an optional query.
+pub fn check_target(target: &str) -> Result<(), &'static str> {
+    if target.contains('#') {
+        return Err("cannot hold a fragment ('#')");
+    }
+    let rooted = if target.starts_with('/') {
+        Cow::Borrowed(target)
+    } else {
+        Cow::Owned(format!("/{target}"))
+    };
+    http::uri::PathAndQuery::try_from(rooted.as_ref())
+        .map(|_| ())
+        .map_err(|_| "is not a valid URI path: encode spaces and other reserved characters")
+}
+
+/// The pieces with every group replaced by `value`.
+fn sample(pieces: &[Piece], value: &str) -> String {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => text.as_ref(),
+            Piece::Group(_) => value,
+        })
+        .collect()
+}
+
+/// Literal text of pieces without groups.
+fn literal(pieces: &[Piece]) -> Box<str> {
+    pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Text(text) => Some(text.as_ref()),
+            Piece::Group(_) => None,
+        })
+        .collect::<String>()
+        .into_boxed_str()
+}
+
+/// The replacement in the syntax of the `regex` crate: groups as `${n}`, so a following
+/// letter or digit is not read as part of the group name, and `$` escaped as `$$`.
+fn regex_replacement(pieces: &[Piece]) -> Box<str> {
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            Piece::Text(text) => out.push_str(&text.replace('$', "$$")),
+            Piece::Group(group) => {
+                out.push_str("${");
+                out.push_str(&group.to_string());
+                out.push('}');
+            },
+        }
+    }
+    out.into_boxed_str()
+}
+
+/// Replacement of a `*` rule: each `$1` is the unmatched rest of the path.
+#[derive(Debug, Clone)]
+struct Replacement {
+    pieces: Box<[Piece]>,
+}
+
+impl Default for Replacement {
+    /// The rest of the path as is.
+    fn default() -> Self {
+        Self { pieces: Box::new([Piece::Group(1)]) }
+    }
+}
+
+impl Replacement {
+    /// `to` of a `*` rule. Without `$1` the rest follows `to` for prefix rules and precedes
+    /// it for suffix rules.
+    fn new(pieces: Vec<Piece>, prefix: bool) -> Self {
+        let mut pieces = pieces;
+        if !pieces.contains(&Piece::Group(1)) {
+            if prefix {
+                pieces.push(Piece::Group(1));
+            } else {
+                pieces.insert(0, Piece::Group(1));
+            }
+        }
+        Self { pieces: pieces.into_boxed_slice() }
+    }
+
+    fn apply<'a>(&self, rest: &'a str) -> Cow<'a, str> {
+        if let [Piece::Group(1)] = self.pieces.as_ref() {
+            return Cow::Borrowed(rest);
+        }
+
+        let mut out = String::with_capacity(rest.len() + 16);
+        for piece in self.pieces.iter() {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Group(_) => out.push_str(rest),
+            }
+        }
+        Cow::Owned(out)
+    }
 }
 
 /// Flat (vector-backed) trie used for both prefix and suffix matching.
@@ -85,7 +281,7 @@ impl FlatTrie {
     /// (first registration wins, consistent with global priority order).
     ///
     /// Children are kept sorted by byte so the hot-path lookup can binary-search.
-    fn insert<I: Iterator<Item = u8>>(&mut self, iter: I, to: Box<str>, priority: u32) {
+    fn insert<I: Iterator<Item = u8>>(&mut self, iter: I, to: Replacement, priority: u32) {
         if priority < self.min_prio {
             self.min_prio = priority;
         }
@@ -120,9 +316,9 @@ impl FlatTrie {
     ///
     /// Returns `None` if no rule matched.
     #[inline]
-    fn find_best<I: Iterator<Item = u8>>(&self, iter: I) -> Option<(usize, &str, u32)> {
+    fn find_best<I: Iterator<Item = u8>>(&self, iter: I) -> Option<(usize, &Replacement, u32)> {
         let mut current_idx: usize = 0;
-        let mut best: Option<(u32, usize, &str)> = self.nodes[0].rule.as_ref().map(|(prio, to)| (*prio, 0, to.as_ref()));
+        let mut best: Option<(u32, usize, &Replacement)> = self.nodes[0].rule.as_ref().map(|(prio, to)| (*prio, 0, to));
 
         let mut consumed: usize = 0;
 
@@ -136,7 +332,7 @@ impl FlatTrie {
                 if let Some((prio, to)) = self.nodes[current_idx].rule.as_ref() {
                     // Keep the lowest priority (earliest registration).
                     if best.is_none_or(|(bp, _, _)| *prio < bp) {
-                        best = Some((*prio, consumed, to.as_ref()));
+                        best = Some((*prio, consumed, to));
                     }
                 }
             } else {
@@ -194,7 +390,7 @@ impl RewriteEngine {
         strip_prefix: Option<&str>,
         strip_suffix: Option<&str>,
         trailing_slash: TrailingSlashAction,
-    ) -> Result<Self, RegexError> {
+    ) -> Result<Self, RewriteError> {
         let mut exact = AHashMap::default();
         let mut prefix_trie = FlatTrie::new();
         let mut suffix_trie = FlatTrie::new();
@@ -204,34 +400,48 @@ impl RewriteEngine {
 
         // Optional global strip rules (highest priority if present).
         if let Some(prefix) = strip_prefix.filter(|s| !s.is_empty()) {
-            prefix_trie.insert(prefix.bytes(), "".into(), priority);
+            prefix_trie.insert(prefix.bytes(), Replacement::default(), priority);
             priority += 1;
         }
 
         if let Some(suffix) = strip_suffix.filter(|s| !s.is_empty()) {
             // Store reversed so that find_best can walk path.bytes().rev().
-            suffix_trie.insert(suffix.bytes().rev(), "".into(), priority);
+            suffix_trie.insert(suffix.bytes().rev(), Replacement::default(), priority);
             priority += 1;
         }
 
         for (from, to) in raw_rules {
             let from_str = from.trim();
-            let to_boxed: Box<str> = to.into_boxed_str();
+            let capture_error = || RewriteError::Capture { from: from_str.to_string(), to: to.clone() };
+            let pieces = pieces(&to);
+            check_target(&sample(&pieces, "x")).map_err(|reason| RewriteError::Target { to: to.clone(), reason })?;
 
-            if let Some(prefix) = from_str.strip_suffix('*') {
+            if let Some(prefix) = from_str.strip_suffix('*').filter(|p| is_plain_path(p)) {
                 // Prefix rule: "foo*" matches anything starting with "foo".
-                prefix_trie.insert(prefix.bytes(), to_boxed, priority);
-            } else if let Some(suffix) = from_str.strip_prefix('*') {
+                if groups(&pieces).any(|n| n != 1) {
+                    return Err(capture_error());
+                }
+                prefix_trie.insert(prefix.bytes(), Replacement::new(pieces, true), priority);
+            } else if let Some(suffix) = from_str.strip_prefix('*').filter(|s| is_plain_path(s)) {
                 // Suffix rule: "*bar" matches anything ending with "bar".
-                suffix_trie.insert(suffix.bytes().rev(), to_boxed, priority);
+                if groups(&pieces).any(|n| n != 1) {
+                    return Err(capture_error());
+                }
+                suffix_trie.insert(suffix.bytes().rev(), Replacement::new(pieces, false), priority);
             } else if is_plain_path(from_str) {
                 // No regex metacharacters → exact match.
-                exact.insert(from_str.into(), (priority, to_boxed));
+                if groups(&pieces).next().is_some() {
+                    return Err(capture_error());
+                }
+                exact.insert(from_str.into(), (priority, literal(&pieces)));
             } else {
                 // Compile as regex. Failure bubbles up.
                 let re = Regex::new(from_str)?;
+                if groups(&pieces).any(|n| n >= re.captures_len()) {
+                    return Err(capture_error());
+                }
                 regex_patterns.push(from_str.to_string());
-                regexes.push((priority, re, to_boxed));
+                regexes.push((priority, re, regex_replacement(&pieces)));
             }
             priority += 1;
         }
@@ -289,8 +499,8 @@ impl RewriteEngine {
     fn best_candidate<'a>(&'a self, path: &'a str, full: bool) -> Option<Candidate<'a>> {
         enum MatchKind<'a> {
             Exact(&'a str),
-            Prefix { len: usize, to: &'a str },
-            Suffix { len: usize, to: &'a str },
+            Prefix { len: usize, to: &'a Replacement },
+            Suffix { len: usize, to: &'a Replacement },
             Regex(String),
         }
 
@@ -311,17 +521,7 @@ impl RewriteEngine {
             && prio < best_prio
         {
             if !full && prio == 0 {
-                let rest = &path[len..];
-                let cow = if to.is_empty() {
-                    Cow::Borrowed(rest)
-                } else {
-                    let mut out = String::with_capacity(to.len() + rest.len());
-                    out.push_str(to);
-                    out.push_str(rest);
-                    Cow::Owned(out)
-                };
-
-                return Some(Candidate { cow });
+                return Some(Candidate { cow: to.apply(&path[len..]) });
             }
 
             best_prio = prio;
@@ -333,17 +533,7 @@ impl RewriteEngine {
             && prio < best_prio
         {
             if !full && prio == 0 {
-                let rest = &path[..path.len() - len];
-                let cow = if to.is_empty() {
-                    Cow::Borrowed(rest)
-                } else {
-                    let mut out = String::with_capacity(rest.len() + to.len());
-                    out.push_str(rest);
-                    out.push_str(to);
-                    Cow::Owned(out)
-                };
-
-                return Some(Candidate { cow });
+                return Some(Candidate { cow: to.apply(&path[..path.len() - len]) });
             }
 
             best_prio = prio;
@@ -364,28 +554,8 @@ impl RewriteEngine {
 
         let cow = match best {
             Some(MatchKind::Exact(to)) => Cow::Borrowed(to),
-            Some(MatchKind::Prefix { len, to }) => {
-                let rest = &path[len..];
-                if to.is_empty() {
-                    Cow::Borrowed(rest)
-                } else {
-                    let mut out = String::with_capacity(to.len() + rest.len());
-                    out.push_str(to);
-                    out.push_str(rest);
-                    Cow::Owned(out)
-                }
-            },
-            Some(MatchKind::Suffix { len, to }) => {
-                let rest = &path[..path.len() - len];
-                if to.is_empty() {
-                    Cow::Borrowed(rest)
-                } else {
-                    let mut out = String::with_capacity(rest.len() + to.len());
-                    out.push_str(rest);
-                    out.push_str(to);
-                    Cow::Owned(out)
-                }
-            },
+            Some(MatchKind::Prefix { len, to }) => to.apply(&path[len..]),
+            Some(MatchKind::Suffix { len, to }) => to.apply(&path[..path.len() - len]),
             Some(MatchKind::Regex(rewritten)) => Cow::Owned(rewritten),
             None => Cow::Borrowed(path),
         };
@@ -418,52 +588,102 @@ impl RewriteEngine {
             return Ok(None);
         }
 
-        let query = uri.query();
-        let mut path_and_query = String::with_capacity(rewritten.len() + 2 + query.map_or(0, str::len));
-
-        if !rewritten.starts_with('/') {
-            path_and_query.push('/');
-        }
-        path_and_query.push_str(&rewritten);
-
-        if let Some(query) = query {
-            path_and_query.push('?');
-            path_and_query.push_str(query);
-        }
-
-        Ok(Some(http::Uri::from(http::uri::PathAndQuery::try_from(path_and_query)?)))
+        with_query(rewritten, uri.query()).map(Some)
     }
 
-    /// Apply the configured trailing-slash policy.
-    ///
-    /// Special care is taken to keep `Cow::Borrowed` when possible (zero
-    /// allocation on the `Never` path for already-borrowed slices).
     #[inline]
     fn apply_trailing_slash<'a>(&self, path: Cow<'a, str>) -> Cow<'a, str> {
-        match self.trailing_slash {
-            TrailingSlashAction::Ignore => path,
-            TrailingSlashAction::Always => {
-                if path.ends_with('/') {
-                    path
-                } else {
-                    let mut owned = path.into_owned();
-                    owned.push('/');
-                    Cow::Owned(owned)
-                }
+        self.trailing_slash.apply(path)
+    }
+}
+
+/// URI of the upstream request: `path` followed by the request `query`. A query already in
+/// `path`, from the rewrite target, comes first.
+fn with_query(path: Cow<'_, str>, query: Option<&str>) -> Result<http::Uri, http::uri::InvalidUri> {
+    let query = query.filter(|q| !q.is_empty());
+    let rooted = path.starts_with('/');
+    let mut path_and_query = match path {
+        Cow::Owned(owned) if rooted => owned,
+        path => {
+            let mut buffer = String::with_capacity(path.len() + 2 + query.map_or(0, str::len));
+            if !rooted {
+                buffer.push('/');
+            }
+            buffer.push_str(&path);
+            buffer
+        },
+    };
+
+    if let Some(query) = query {
+        path_and_query.push(if path_and_query.contains('?') { '&' } else { '?' });
+        path_and_query.push_str(query);
+    }
+
+    Ok(http::Uri::from(http::uri::PathAndQuery::try_from(path_and_query)?))
+}
+
+/// How a route changes the path sent to its upstream.
+#[derive(Debug, Clone)]
+pub enum UriRewrite {
+    Rules(Arc<RewriteEngine>),
+    /// `rewrite { path = "..." }`: the whole path, built from the route parameters.
+    Path {
+        template: ParamTemplate,
+        trailing_slash: TrailingSlashAction,
+    },
+}
+
+impl UriRewrite {
+    /// The rewritten URI of `uri`, or `None` when the path does not change. `path` is the
+    /// client request path the route `params` were matched in.
+    pub fn rewrite_uri(
+        &self,
+        uri: &http::Uri,
+        path: &str,
+        params: &ParamSpans,
+    ) -> Result<Option<http::Uri>, http::uri::InvalidUri> {
+        match self {
+            Self::Rules(engine) => engine.rewrite_uri(uri),
+            Self::Path { template, trailing_slash } => {
+                let rendered = trailing_slash.apply(Cow::Owned(template.render(path, params)));
+                with_query(rendered, uri.query()).map(Some)
             },
-            TrailingSlashAction::Never => {
-                // Root "/" must stay as-is; everything else loses a trailing slash.
-                if path == "/" || !path.ends_with('/') {
-                    path
+        }
+    }
+
+    pub fn uses_params(&self) -> bool {
+        matches!(self, Self::Path { template, .. } if template.has_params())
+    }
+}
+
+impl TrailingSlashAction {
+    /// Applies the policy to the path part of `target`, before any `?query` a rewrite put
+    /// in it, borrowing when nothing changes.
+    #[inline]
+    pub fn apply<'a>(self, target: Cow<'a, str>) -> Cow<'a, str> {
+        let path_len = target.find('?').unwrap_or(target.len());
+        let path = &target[..path_len];
+
+        let edit = match self {
+            TrailingSlashAction::Ignore => None,
+            TrailingSlashAction::Always if path.ends_with('/') => None,
+            TrailingSlashAction::Always => Some(true),
+            // Root "/" must stay as-is; everything else loses a trailing slash.
+            TrailingSlashAction::Never if path == "/" || !path.ends_with('/') => None,
+            TrailingSlashAction::Never => Some(false),
+        };
+
+        match (edit, target) {
+            (None, target) => target,
+            (Some(false), Cow::Borrowed(s)) if path_len == s.len() => Cow::Borrowed(&s[..path_len - 1]),
+            (Some(add), target) => {
+                let mut owned = target.into_owned();
+                if add {
+                    owned.insert(path_len, '/');
                 } else {
-                    match path {
-                        Cow::Borrowed(s) => Cow::Borrowed(&s[..s.len() - 1]),
-                        Cow::Owned(mut s) => {
-                            s.pop();
-                            Cow::Owned(s)
-                        },
-                    }
+                    owned.remove(path_len - 1);
                 }
+                Cow::Owned(owned)
             },
         }
     }
@@ -510,7 +730,103 @@ mod tests {
     #[test]
     fn valid_regex_ok() {
         let rules = vec![("^/api/.*".to_string(), "/v2$0".to_string())];
-        assert!(RewriteEngine::new(rules, None, None, TrailingSlashAction::Ignore).is_ok());
+        let e = RewriteEngine::new(rules, None, None, TrailingSlashAction::Ignore).unwrap();
+        assert_eq!(e.apply("/api/users"), "/v2/api/users");
+    }
+
+    #[test]
+    fn replacements_read_every_group_and_escape() {
+        let e = engine(
+            vec![
+                ("/a/*", "/b/${1}/$1"),
+                ("/cost/*", "/price/$$1/$1"),
+                ("/exact", "/total$$"),
+                (r"^/r/(\d+)$", "/x/${1}$$"),
+            ],
+            None,
+            None,
+            TrailingSlashAction::Ignore,
+        );
+        assert_eq!(e.apply("/a/rest"), "/b/rest/rest");
+        assert_eq!(e.apply("/cost/9"), "/price/$1/9");
+        assert_eq!(e.apply("/exact"), "/total$");
+        assert_eq!(e.apply("/r/42"), "/x/42$");
+    }
+
+    #[test]
+    fn trailing_slash_applies_to_the_path_before_the_query() {
+        let ensure = engine(
+            vec![(r"^/users/(\d+)/posts$", "/posts?user=$1")],
+            None,
+            None,
+            TrailingSlashAction::Always,
+        );
+        assert_eq!(ensure.apply("/users/7/posts"), "/posts/?user=7");
+
+        let strip = engine(vec![("/x", "/y/?a=/")], None, None, TrailingSlashAction::Never);
+        assert_eq!(strip.apply("/x"), "/y?a=/");
+
+        assert_eq!(TrailingSlashAction::Never.apply(Cow::Borrowed("/d/")), "/d");
+        assert_eq!(TrailingSlashAction::Never.apply(Cow::Borrowed("/?q=/")), "/?q=/");
+        assert_eq!(TrailingSlashAction::Always.apply(Cow::Borrowed("/d?q")), "/d/?q");
+    }
+
+    #[test]
+    fn star_rules_place_the_rest_at_dollar_one() {
+        let e = engine(
+            vec![("/v1/*", "/v2/$1"), ("*.json", "$1.v2.json")],
+            None,
+            None,
+            TrailingSlashAction::Ignore,
+        );
+        assert_eq!(e.apply("/v1/users/7"), "/v2/users/7");
+        assert_eq!(e.apply("/data/a.json"), "/data/a.v2.json");
+
+        let e = engine(vec![("/old/*", "/new/$1/latest")], None, None, TrailingSlashAction::Ignore);
+        assert_eq!(e.apply("/old/docs"), "/new/docs/latest");
+    }
+
+    #[test]
+    fn regex_groups_followed_by_text() {
+        let e = engine(vec![(r"^/u/(\d+)$", "/users/$1abc")], None, None, TrailingSlashAction::Ignore);
+        assert_eq!(e.apply("/u/42"), "/users/42abc");
+
+        let e = engine(vec![(r"^/p/(\d+)$", "/cost/$$$1")], None, None, TrailingSlashAction::Ignore);
+        assert_eq!(e.apply("/p/5"), "/cost/$5");
+    }
+
+    #[test]
+    fn captures_without_a_group_are_rejected() {
+        for (from, to) in [("/exact", "/x/$1"), ("/a/*", "/b/$2"), ("*.json", "${2}"), (r"^/u/(\d+)$", "/u/$2")] {
+            let rules = vec![(from.to_string(), to.to_string())];
+            let err = RewriteEngine::new(rules, None, None, TrailingSlashAction::Ignore);
+            assert!(matches!(err, Err(RewriteError::Capture { .. })), "{from} -> {to}");
+        }
+    }
+
+    #[test]
+    fn trailing_slash_names() {
+        assert_eq!("ensure".parse(), Ok(TrailingSlashAction::Always));
+        assert_eq!("strip".parse(), Ok(TrailingSlashAction::Never));
+        assert_eq!("keep".parse(), Ok(TrailingSlashAction::Ignore));
+        assert_eq!("always".parse(), Ok(TrailingSlashAction::Always));
+        assert!("sometimes".parse::<TrailingSlashAction>().is_err());
+    }
+
+    #[test]
+    fn query_of_the_target_joins_the_request_query() {
+        let e = engine(
+            vec![(r"^/users/(\d+)/posts$", "/posts?user=$1")],
+            None,
+            None,
+            TrailingSlashAction::Ignore,
+        );
+
+        let uri: http::Uri = "/users/7/posts?page=2".parse().unwrap();
+        assert_eq!(e.rewrite_uri(&uri).unwrap().unwrap(), "/posts?user=7&page=2");
+
+        let uri: http::Uri = "/users/7/posts".parse().unwrap();
+        assert_eq!(e.rewrite_uri(&uri).unwrap().unwrap(), "/posts?user=7");
     }
 
     // ----- Exact match -----

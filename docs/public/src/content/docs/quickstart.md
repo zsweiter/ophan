@@ -35,11 +35,15 @@ upstreams {
 }
 
 routes {
-    path "/" {
+    path "/*" {
         backend = upstream("example")
     }
 }
 ```
+
+A route without `hosts` answers `localhost` only, which is what you need on your machine. To
+serve a domain or any host, add `hosts = ["api.example.com"]` or `hosts = ["*"]`; see
+[Hosts](/routing#hosts).
 
 ## Run Ophan
 

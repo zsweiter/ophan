@@ -8,8 +8,8 @@ use crate::{auth::claims::Claims, config::JwtValidatorConfig, serialization::get
 /// Validates access tokens against a [`JwtValidatorConfig`].
 ///
 /// Signature, `exp`, `nbf`, `iss` and `aud` are checked with the rules
-/// compiled into the configuration; `iat` is additionally rejected when it
-/// lies further in the future than the configured skew.
+/// compiled into the configuration; `iat` is optional and, when present, is
+/// rejected if it lies further in the future than the configured skew.
 #[derive(Debug, Default)]
 pub struct JwtValidator;
 
@@ -33,9 +33,9 @@ impl JwtValidator {
         let decoded = decode::<Claims>(token, key, config.validation(algorithm))?;
         let claims = decoded.claims;
 
-        if let Some(max_skew) = config.max_iat_future_skew_secs() {
+        if let (Some(max_skew), Some(iat)) = (config.max_iat_future_skew_secs(), claims.iat) {
             let now = get_current_timestamp().as_secs();
-            let issued_at = u64::try_from(claims.iat).unwrap_or(u64::MAX);
+            let issued_at = u64::try_from(iat).unwrap_or(u64::MAX);
             if issued_at > now.saturating_add(max_skew) {
                 return Err(ErrorKind::ImmatureSignature.into());
             }
@@ -75,7 +75,7 @@ mod tests {
     #[test]
     fn accepts_token_with_expected_iss_and_aud() {
         let token = sign(json!({ "sub": "u", "iat": now(), "exp": now() + 600, "iss": ISS, "aud": AUD }));
-        assert_eq!(validate(&token, &config()).unwrap().sub, "u");
+        assert_eq!(validate(&token, &config()).unwrap().sub.as_deref(), Some("u"));
     }
 
     #[test]
@@ -115,6 +115,22 @@ mod tests {
 
         config.set_issuers(vec![ImmerStr::from("https://other")]);
         assert!(validate(&token, &config).is_ok());
+    }
+
+    #[test]
+    fn accepts_tokens_without_iat() {
+        let token = sign(json!({ "sub": "u", "exp": now() + 600, "iss": ISS, "aud": AUD }));
+        let claims = validate(&token, &config()).unwrap();
+        assert_eq!(claims.iat, None);
+    }
+
+    #[test]
+    fn accepts_tokens_without_sub() {
+        let token = sign(json!({ "client_id": "billing", "iat": now(), "exp": now() + 600, "iss": ISS, "aud": AUD }));
+        let claims = validate(&token, &config()).unwrap();
+        assert_eq!(claims.sub, None);
+        assert_eq!(claims.get_by_dot("sub"), None);
+        assert_eq!(claims.get_by_dot("client_id"), Some("billing"));
     }
 
     #[test]

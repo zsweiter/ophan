@@ -118,31 +118,46 @@ fn htu_matches(htu: &str, ctx: &DPoPRequestContext) -> bool {
         && normalize_path(path) == normalize_path(strip_query_and_fragment(ctx.path))
 }
 
-/// Bounded record of recently accepted proof identifiers.
+/// Where accepted proof identifiers are recorded until their proof is too old to pass.
+///
+/// The key is the first 128 bits of `SHA-256(jkt, 0, jti)` ([`replay_key`]) and times are
+/// seconds since the UNIX epoch, so a store shared between replicas sees the same key and
+/// times for the same proof. A shared store must record atomically ("set if absent"):
+/// an eventually consistent one leaves a window in which a proof replayed against another
+/// replica is accepted.
+pub trait ReplayStore: Send + Sync {
+    /// Records the proof `key` until `expires_at`. Fails with [`DpopError::Replayed`] when it
+    /// is already recorded and still live.
+    fn insert(&self, key: u128, expires_at: u64, now: u64) -> Result<(), DpopError>;
+}
+
+/// Key of a proof in a [`ReplayStore`].
+pub fn replay_key(jkt: &str, jti: &str) -> u128 {
+    let digest = Sha256::new().chain_update(jkt).chain_update([0]).chain_update(jti).finalize();
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    u128::from_le_bytes(key)
+}
+
+/// Bounded in-memory record of recently accepted proof identifiers, the default
+/// [`ReplayStore`] of a single process.
 ///
 /// Entries live until their proof can no longer pass the `iat` freshness
 /// check. When the record is full of live entries new proofs are refused
 /// rather than risking an undetected replay.
-struct ReplayCache {
+pub struct ReplayCache {
     seen: DashMap<u128, u64>,
     capacity: usize,
     last_sweep: AtomicU64,
 }
 
 impl ReplayCache {
-    fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             seen: DashMap::new(),
             capacity,
             last_sweep: AtomicU64::new(0),
         }
-    }
-
-    fn key(jkt: &str, jti: &str) -> u128 {
-        let digest = Sha256::new().chain_update(jkt).chain_update([0]).chain_update(jti).finalize();
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&digest[..16]);
-        u128::from_le_bytes(key)
     }
 
     fn sweep(&self, now: u64, full: bool) {
@@ -152,8 +167,9 @@ impl ReplayCache {
             self.seen.retain(|_, expires_at| *expires_at > now);
         }
     }
+}
 
-    /// Records the proof, failing if it was already seen and is still live.
+impl ReplayStore for ReplayCache {
     fn insert(&self, key: u128, expires_at: u64, now: u64) -> Result<(), DpopError> {
         let full = self.seen.len() >= self.capacity;
         self.sweep(now, full);
@@ -179,7 +195,7 @@ impl ReplayCache {
 /// RFC 9449
 pub struct DpopValidator {
     validations: AHashMap<Algorithm, Validation>,
-    replay: ReplayCache,
+    replay: Box<dyn ReplayStore>,
 }
 
 impl Default for DpopValidator {
@@ -196,6 +212,12 @@ impl DpopValidator {
     /// Creates a validator remembering at most `capacity` live proof
     /// identifiers for replay detection.
     pub fn with_replay_capacity(capacity: usize) -> Self {
+        Self::with_replay_store(Box::new(ReplayCache::new(capacity.max(1))))
+    }
+
+    /// Creates a validator that records proofs in `replay`, such as a store shared between
+    /// replicas.
+    pub fn with_replay_store(replay: Box<dyn ReplayStore>) -> Self {
         let validations = PROOF_ALGORITHMS
             .into_iter()
             .map(|algorithm| {
@@ -210,7 +232,7 @@ impl DpopValidator {
             })
             .collect();
 
-        Self { validations, replay: ReplayCache::new(capacity.max(1)) }
+        Self { validations, replay }
     }
 
     pub fn validate(&self, dpop_proof: &str, access_token: &str, cnf: &CnfClaim, ctx: DPoPRequestContext) -> Result<(), Error> {
@@ -276,9 +298,7 @@ impl DpopValidator {
         // proofs cannot fill the replay record.
         let issued_at = u64::try_from(proof_claims.iat).unwrap_or(u64::MAX);
         let expires_at = issued_at.saturating_add(MAX_PROOF_AGE_SECS).saturating_add(1);
-        self.replay
-            .insert(ReplayCache::key(&actual_jkt, &proof_claims.jti), expires_at, now)
-            .map_err(Error::Dpop)
+        self.replay.insert(replay_key(&actual_jkt, &proof_claims.jti), expires_at, now).map_err(Error::Dpop)
     }
 }
 
@@ -377,6 +397,28 @@ mod tests {
         ));
         assert!(htu_matches("https://[::1]/a", &ctx("https", "[::1]:443", "/a")));
         assert!(!htu_matches("https://[::1]/a", &ctx("https", "[::2]", "/a")));
+    }
+
+    #[test]
+    fn a_shared_replay_store_detects_replays_across_validators() {
+        struct Shared(std::sync::Arc<ReplayCache>);
+        impl ReplayStore for Shared {
+            fn insert(&self, key: u128, expires_at: u64, now: u64) -> Result<(), DpopError> {
+                self.0.insert(key, expires_at, now)
+            }
+        }
+
+        let store = std::sync::Arc::new(ReplayCache::new(16));
+        let replica_a = DpopValidator::with_replay_store(Box::new(Shared(store.clone())));
+        let replica_b = DpopValidator::with_replay_store(Box::new(Shared(store)));
+        let key = proof_key();
+        let cnf = CnfClaim { jkt: key.jkt.clone() };
+        let request = || ctx("https", "api.example.com", "/resource");
+
+        let proof = proof(&key, "jti-shared", "https://api.example.com/resource");
+        replica_a.validate(&proof, ACCESS_TOKEN, &cnf, request()).expect("fresh proof must be accepted");
+        let replay = replica_b.validate(&proof, ACCESS_TOKEN, &cnf, request());
+        assert!(matches!(replay, Err(Error::Dpop(DpopError::Replayed))));
     }
 
     #[test]

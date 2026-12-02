@@ -5,32 +5,142 @@ use flatkit::sizes::ByteSize;
 #[derive(Debug, Clone)]
 pub struct EnvVar<'a>(pub Cow<'a, str>);
 
-impl<'a> EnvVar<'a> {
-    #[inline]
-    pub fn get_value(&self) -> Option<String> {
-        std::env::var(self.0.as_ref()).ok()
+const FILE_SUFFIX: &str = "_FILE";
+
+impl EnvVar<'_> {
+    /// Value of the variable. `env("NAME")` falls back to the file named by `NAME_FILE`, and
+    /// `env("NAME_FILE")` reads the file it names, as Docker and Kubernetes secrets are mounted.
+    pub fn get_value(&self) -> Result<String, String> {
+        self.resolve_with(|name| std::env::var(name).ok())
+    }
+
+    fn resolve_with(&self, lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+        let name = self.0.as_ref();
+        if name.ends_with(FILE_SUFFIX) {
+            let path = lookup(name).ok_or_else(|| format!("environment variable '{name}' is not set"))?;
+            return read_secret_file(&format!("'{name}'"), &path);
+        }
+
+        let file_var = format!("{name}{FILE_SUFFIX}");
+        match (lookup(name), lookup(&file_var)) {
+            (Some(_), Some(_)) => Err(format!("both '{name}' and '{file_var}' are set, set only one")),
+            (Some(value), None) => Ok(value),
+            (None, Some(path)) => read_secret_file(&format!("'{file_var}'"), &path),
+            (None, None) => Err(format!("environment variable '{name}' is not set, nor '{file_var}'")),
+        }
+    }
+}
+
+fn read_secret_file(var: &str, path: &str) -> Result<String, String> {
+    let content = std::fs::read_to_string(path).map_err(|e| format!("{var} names the file '{path}': {e}"))?;
+    let value = content.trim_end_matches(['\r', '\n']);
+    if value.is_empty() {
+        return Err(format!("{var} names the file '{path}', which is empty"));
+    }
+    Ok(value.to_owned())
+}
+
+/// How the text of a secret encodes its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecretFormat {
+    #[default]
+    Utf8,
+    /// Standard or URL-safe alphabet, with or without padding.
+    Base64,
+    /// URL-safe alphabet, with or without padding.
+    Base64Url,
+}
+
+impl SecretFormat {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "utf8" => Ok(Self::Utf8),
+            "base64" => Ok(Self::Base64),
+            "base64url" => Ok(Self::Base64Url),
+            other => Err(format!("unknown secret format '{other}': use utf8, base64 or base64url")),
+        }
+    }
+
+    fn decode(self, text: &str) -> Result<Vec<u8>, String> {
+        use base64::Engine;
+        use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+        const CONFIG: GeneralPurposeConfig = GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+        const STANDARD: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG);
+        const URL_SAFE: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, CONFIG);
+
+        let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        match self {
+            Self::Utf8 => Ok(text.as_bytes().to_vec()),
+            Self::Base64 => {
+                let standard = compact.replace('-', "+").replace('_', "/");
+                STANDARD.decode(standard).map_err(|e| format!("not valid base64: {e}"))
+            },
+            Self::Base64Url => URL_SAFE.decode(compact).map_err(|e| format!("not valid base64url: {e}")),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
-pub enum RawSecretKey<'a> {
+pub enum RawSecretSource<'a> {
     Env(EnvVar<'a>),
-    Base64(&'a str),
-}
-
-/// A secret given either inline or as an `env("NAME")` reference.
-#[derive(Debug, Clone)]
-pub enum RawSecretValue<'a> {
-    Env(EnvVar<'a>),
+    File(&'a str),
     Literal(&'a str),
 }
 
-impl RawSecretValue<'_> {
-    pub fn resolve(&self) -> Result<String, String> {
-        match self {
-            Self::Literal(value) => Ok((*value).to_owned()),
-            Self::Env(env) => env.get_value().ok_or_else(|| format!("environment variable '{}' is not set", env.0)),
+/// A secret written inline, as `env("NAME"[, format])` or as `file("path"[, format])`.
+#[derive(Debug, Clone)]
+pub struct RawSecretValue<'a> {
+    pub source: RawSecretSource<'a>,
+    pub format: Option<SecretFormat>,
+}
+
+impl<'a> RawSecretValue<'a> {
+    pub fn literal(value: &'a str) -> Self {
+        Self { source: RawSecretSource::Literal(value), format: None }
+    }
+
+    pub fn env(name: &'a str) -> Self {
+        Self {
+            source: RawSecretSource::Env(EnvVar(Cow::Borrowed(name))),
+            format: None,
         }
+    }
+
+    /// Where the secret comes from, for error messages.
+    pub fn origin(&self) -> String {
+        match &self.source {
+            RawSecretSource::Env(env) => format!("env(\"{}\")", env.0),
+            RawSecretSource::File(path) => format!("file(\"{path}\")"),
+            RawSecretSource::Literal(_) => "the inline value".to_owned(),
+        }
+    }
+
+    fn text(&self) -> Result<String, String> {
+        match &self.source {
+            RawSecretSource::Literal(value) => Ok((*value).to_owned()),
+            RawSecretSource::Env(env) => env.get_value(),
+            RawSecretSource::File(path) => read_secret_file("file()", path),
+        }
+    }
+
+    /// The secret bytes, decoded with its format or with `default` when it names none.
+    pub fn bytes(&self, default: SecretFormat) -> Result<Vec<u8>, String> {
+        let bytes = self
+            .format
+            .unwrap_or(default)
+            .decode(&self.text()?)
+            .map_err(|e| format!("{}: {e}", self.origin()))?;
+        if bytes.is_empty() {
+            return Err(format!("{} is empty", self.origin()));
+        }
+        Ok(bytes)
+    }
+
+    /// The secret as text: its bytes, decoded with its format, must be UTF-8.
+    pub fn resolve(&self) -> Result<String, String> {
+        let bytes = self.bytes(SecretFormat::Utf8)?;
+        String::from_utf8(bytes).map_err(|_| format!("{} does not decode to UTF-8 text", self.origin()))
     }
 }
 
@@ -47,18 +157,68 @@ pub struct RawConfig<'a> {
 #[derive(Debug, Clone)]
 pub struct RawMaster<'a> {
     pub name: &'a str,
-    pub user: &'a str,
+    pub user: Option<&'a str>,
     pub workers: RawWorkers,
-    pub pid: &'a str,
-    pub error_log: &'a str,
+    pub pid: Option<&'a str>,
+    pub max_open_files: Option<u64>,
     pub includes: Vec<&'a str>,
-    pub metrics: Option<RawMetrics<'a>>,
+    pub log: Option<RawLog<'a>>,
+    pub admin: Option<RawAdmin<'a>>,
+    pub shutdown: Option<RawShutdown>,
+    pub reload: Option<RawReload>,
+    pub tracing: Option<RawTracing<'a>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RawMetrics<'a> {
+#[derive(Debug, Clone, Default)]
+pub struct RawLog<'a> {
+    pub format: Option<&'a str>,
+    pub level: Option<&'a str>,
+    pub output: Option<&'a str>,
+    pub access_log: Option<RawAccessLog<'a>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawAccessLog<'a> {
+    pub enabled: Option<bool>,
+    pub output: Option<&'a str>,
+}
+
+/// `metrics` or `health` of the `admin` block: `false`, `true` (default path) or a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawAdminEndpoint<'a> {
+    Enabled(bool),
+    Path(&'a str),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawAdmin<'a> {
     pub listen: Option<&'a str>,
-    pub path: Option<&'a str>,
+    pub metrics: Option<RawAdminEndpoint<'a>>,
+    pub health: Option<RawAdminEndpoint<'a>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawShutdown {
+    pub drain_delay: Option<Duration>,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawReload {
+    /// `None` when the block sets `watch = false`.
+    pub watch: Option<Option<Duration>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawTracing<'a> {
+    pub propagate: Option<Vec<&'a str>>,
+    pub otlp: Option<RawOtlp<'a>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawOtlp<'a> {
+    pub endpoint: Option<&'a str>,
+    pub sample: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +278,7 @@ pub struct RawTrustedProxies<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct RawRequiredHeader<'a> {
     pub name: Option<&'a str>,
-    pub value: Option<&'a str>,
+    pub value: Option<RawSecretValue<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,12 +304,14 @@ pub struct RawNetworkPolicy<'a> {
 pub struct RawListenerLimits {
     pub connections: Option<u64>,
     pub request_size: Option<ByteSize>,
+    pub header_size: Option<ByteSize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RawListenerTimeouts {
     pub idle: Option<Duration>,
     pub keepalive: Option<Duration>,
+    pub header: Option<Duration>,
 }
 
 // ============================================================================
@@ -163,9 +325,9 @@ pub struct RawUpstream<'a> {
     pub static_servers: Vec<RawUpstreamServer<'a>>,
     pub tls: Option<RawUpstreamTls<'a>>,
     pub health_check: Option<RawHealthCheck<'a>>,
+    pub discovery: Option<RawDiscovery<'a>>,
     // planed
     pub circuit_breaker: Option<RawCircuitBreaker>,
-    pub discovery: Option<RawDiscovery<'a>>,
     pub registry: Option<RawRegistry<'a>>,
 }
 
@@ -196,16 +358,19 @@ pub struct RawHealthCheck<'a> {
     pub unhealthy_threshold: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawCircuitBreaker {
     pub consecutive_failures: Option<u32>,
+    pub failure_statuses: Option<Vec<u16>>,
     pub ejection_time: Option<Duration>,
+    pub max_ejection_time: Option<Duration>,
     pub max_ejection_percent: Option<u32>,
+    pub max_requests: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawDiscovery<'a> {
-    pub driver: &'a str,
+    pub driver: Option<&'a str>,
     pub dns: Option<&'a str>,
     pub refresh_interval: Option<Duration>,
 }
@@ -243,8 +408,7 @@ pub struct RawPathRoute<'a> {
     pub streaming: Option<RawStreaming>,
     pub policies: Option<RawRoutePolicies<'a>>,
     pub rewrite: Option<RawUriRewrite<'a>>,
-    pub inbound_headers: Option<RawRouteHeadersOpts<'a, RawHeadersOps<'a>>>,
-    pub outbound_headers: Option<RawRouteHeadersOpts<'a, RawHeadersRemove<'a>>>,
+    pub headers: Option<RawHeaderStages<'a>>,
 }
 
 /// Route settings as written in a `route`, `host` or `match` block; `None` means unset.
@@ -259,8 +423,7 @@ pub struct RawRouteFields<'a> {
     pub streaming: Option<RawStreaming>,
     pub policies: Option<RawRoutePolicies<'a>>,
     pub rewrite: Option<RawUriRewrite<'a>>,
-    pub inbound_headers: Option<RawRouteHeadersOpts<'a, RawHeadersOps<'a>>>,
-    pub outbound_headers: Option<RawRouteHeadersOpts<'a, RawHeadersRemove<'a>>>,
+    pub headers: Option<RawHeaderStages<'a>>,
 }
 
 impl<'a> RawRouteFields<'a> {
@@ -290,8 +453,7 @@ impl<'a> RawRouteFields<'a> {
             streaming: self.streaming,
             policies: self.policies,
             rewrite: self.rewrite,
-            inbound_headers: self.inbound_headers,
-            outbound_headers: self.outbound_headers,
+            headers: self.headers,
         })
     }
 
@@ -315,8 +477,7 @@ impl<'a> RawRouteFields<'a> {
             streaming: self.streaming.or_else(|| parent.streaming.clone()),
             policies: RawRoutePolicies::merged(self.policies, parent.policies.as_ref()),
             rewrite: self.rewrite.or_else(|| parent.rewrite.clone()),
-            inbound_headers: RawRouteHeadersOpts::merged(self.inbound_headers, parent.inbound_headers.as_ref()),
-            outbound_headers: RawRouteHeadersOpts::merged(self.outbound_headers, parent.outbound_headers.as_ref()),
+            headers: RawHeaderStages::merged(self.headers, parent.headers.as_ref()),
         }
     }
 }
@@ -422,82 +583,59 @@ pub struct RawStreaming {
 
 #[derive(Debug, Clone)]
 pub struct RawUriRewrite<'a> {
+    pub path: Option<&'a str>,
     pub strip_prefix: Option<&'a str>,
     pub strip_suffix: Option<&'a str>,
     pub replaces: Vec<(&'a str, &'a str)>,
     pub trailing_slash: Option<&'a str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawHeadersOps<'a> {
     pub set: Vec<(&'a str, &'a str)>,
+    pub append: Vec<(&'a str, &'a str)>,
     pub remove: Vec<&'a str>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RawHeadersRemove<'a> {
-    pub remove: Vec<&'a str>,
+/// `headers { ... }`: the rules of each stage of the exchange.
+#[derive(Debug, Clone, Default)]
+pub struct RawHeaderStages<'a> {
+    pub request_ingress: RawHeadersOps<'a>,
+    pub request_upstream: RawHeadersOps<'a>,
+    pub response_origin: RawHeadersOps<'a>,
+    pub response_egress: RawHeadersOps<'a>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RawRouteHeadersOpts<'a, D> {
-    pub opts: RawHeadersOps<'a>,
-    pub upstream: D,
-}
-
-/// Header rules declared at a nested level over the ones it inherits.
-pub trait InheritHeaders: Clone {
-    fn over(self, parent: &Self) -> Self;
-}
-
-impl InheritHeaders for RawHeadersOps<'_> {
-    /// The parent's `set` entries for headers this level sets or removes are dropped, and
-    /// the parent's removals of headers this level sets.
+impl RawHeadersOps<'_> {
+    /// Header rules declared at a nested level over the ones it inherits: the parent's
+    /// rules for headers this level sets or removes are dropped, and the parent's
+    /// appended values are kept before this level's.
     fn over(mut self, parent: &Self) -> Self {
         let named = |list: &[&str], name: &str| list.iter().any(|n| n.eq_ignore_ascii_case(name));
         let own_set: Vec<&str> = self.set.iter().map(|(name, _)| *name).collect();
+        let replaced = |name: &str| named(&own_set, name) || named(&self.remove, name);
 
-        let inherited_set = parent
-            .set
-            .iter()
-            .filter(|(name, _)| !named(&own_set, name) && !named(&self.remove, name))
-            .cloned()
-            .collect::<Vec<_>>();
-        let inherited_remove = parent
-            .remove
-            .iter()
-            .filter(|name| !named(&own_set, name) && !named(&self.remove, name))
-            .copied()
-            .collect::<Vec<_>>();
+        let inherited_set = parent.set.iter().filter(|(name, _)| !replaced(name)).cloned().collect::<Vec<_>>();
+        let inherited_append = parent.append.iter().filter(|(name, _)| !replaced(name)).cloned().collect::<Vec<_>>();
+        let inherited_remove = parent.remove.iter().filter(|name| !replaced(name)).copied().collect::<Vec<_>>();
 
         self.set.splice(0..0, inherited_set);
+        self.append.splice(0..0, inherited_append);
         self.remove.splice(0..0, inherited_remove);
         self
     }
 }
 
-impl InheritHeaders for RawHeadersRemove<'_> {
-    fn over(mut self, parent: &Self) -> Self {
-        let inherited = parent
-            .remove
-            .iter()
-            .filter(|name| !self.remove.iter().any(|own| own.eq_ignore_ascii_case(name)))
-            .copied()
-            .collect::<Vec<_>>();
-
-        self.remove.splice(0..0, inherited);
-        self
-    }
-}
-
-impl<D: InheritHeaders> RawRouteHeadersOpts<'_, D> {
+impl RawHeaderStages<'_> {
     fn merged(own: Option<Self>, parent: Option<&Self>) -> Option<Self> {
         match (own, parent) {
             (own, None) => own,
             (None, Some(parent)) => Some(parent.clone()),
             (Some(own), Some(parent)) => Some(Self {
-                opts: own.opts.over(&parent.opts),
-                upstream: own.upstream.over(&parent.upstream),
+                request_ingress: own.request_ingress.over(&parent.request_ingress),
+                request_upstream: own.request_upstream.over(&parent.request_upstream),
+                response_origin: own.response_origin.over(&parent.response_origin),
+                response_egress: own.response_egress.over(&parent.response_egress),
             }),
         }
     }
@@ -601,7 +739,7 @@ pub enum RawAuthMode<'a> {
         ttl: Option<Duration>,
     },
     Static {
-        secret_key: RawSecretKey<'a>,
+        secret_key: RawSecretValue<'a>,
         alg: &'a str,
     },
 }
@@ -651,6 +789,7 @@ pub struct RawLimiterConfig<'a> {
     pub identifier: Option<&'a str>,
     pub strategy: Option<&'a str>,
     pub exclude_paths: Vec<&'a str>,
+    pub key_seed: Option<RawSecretValue<'a>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -688,4 +827,69 @@ pub struct RawWafRule<'a> {
     pub score: Option<u32>,
     pub when: &'a str, // Logical condition string parsed during evaluation
     pub message: Option<&'a str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn resolve(name: &str, vars: &[(&str, &str)]) -> Result<String, String> {
+        let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        EnvVar(Cow::Borrowed(name)).resolve_with(|n| vars.get(n).cloned())
+    }
+
+    fn secret_file(content: &str) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        file
+    }
+
+    #[test]
+    fn env_reads_the_variable() {
+        assert_eq!(resolve("SECRET", &[("SECRET", "s3cret")]).unwrap(), "s3cret");
+    }
+
+    #[test]
+    fn env_falls_back_to_the_file_variable() {
+        let file = secret_file("from-file\n");
+        let path = file.path().to_str().unwrap();
+        assert_eq!(resolve("SECRET", &[("SECRET_FILE", path)]).unwrap(), "from-file");
+    }
+
+    #[test]
+    fn env_with_file_suffix_reads_the_file() {
+        let file = secret_file("mounted\r\n");
+        let path = file.path().to_str().unwrap();
+        assert_eq!(resolve("SECRET_FILE", &[("SECRET_FILE", path)]).unwrap(), "mounted");
+    }
+
+    #[test]
+    fn env_rejects_both_forms_at_once() {
+        let file = secret_file("x");
+        let path = file.path().to_str().unwrap();
+        let err = resolve("SECRET", &[("SECRET", "a"), ("SECRET_FILE", path)]).unwrap_err();
+        assert!(err.contains("SECRET_FILE"), "{err}");
+    }
+
+    #[test]
+    fn env_errors_name_the_problem() {
+        let err = resolve("SECRET", &[]).unwrap_err();
+        assert!(err.contains("'SECRET'") && err.contains("'SECRET_FILE'"), "{err}");
+
+        let err = resolve("SECRET", &[("SECRET_FILE", "/nonexistent/ophan-secret")]).unwrap_err();
+        assert!(err.contains("/nonexistent/ophan-secret"), "{err}");
+
+        let empty = secret_file("\n");
+        let err = resolve("SECRET_FILE", &[("SECRET_FILE", empty.path().to_str().unwrap())]).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn env_keeps_inner_whitespace() {
+        let file = secret_file("  spaced value  \n");
+        let path = file.path().to_str().unwrap();
+        assert_eq!(resolve("SECRET_FILE", &[("SECRET_FILE", path)]).unwrap(), "  spaced value  ");
+    }
 }

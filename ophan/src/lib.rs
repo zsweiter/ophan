@@ -1,11 +1,16 @@
+pub mod admin;
 pub mod balancer;
 pub mod cli;
+pub mod clock;
 pub mod config;
 pub mod gateway;
 pub mod housekeeping;
+pub mod lifecycle;
 pub mod logging;
 pub mod metrics;
 pub mod middlewares;
+pub mod observability;
+pub mod routing;
 pub mod state;
 pub mod sys;
 
@@ -24,22 +29,24 @@ use tracing_log::LogTracer;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{GatewayConfig, ListenerAddress, NetworkProtocol, OphanConfig, SecurityConfig, get_config_path, load_config};
+use crate::admin::AdminApp;
+use crate::config::{GatewayConfig, ListenerAddress, NetworkProtocol, OphanConfig, SecurityConfig, load_config};
 use crate::gateway::OphanGateway;
+use crate::gateway::app::GatewayApp;
 use crate::gateway::listener::ListenerGuard;
-use crate::housekeeping::{Housekeeping, WatchedGateway};
+use crate::housekeeping::{ConfigWatcher, Housekeeping, WatchedGateway};
 use crate::logging::Logger;
-use crate::metrics::{MetricsApp, UpstreamCollector};
+use crate::metrics::UpstreamCollector;
+use crate::observability::otlp::OtlpExporter;
 use crate::state::{AppContext, AppState};
 use crate::sys::error::ExitCode;
-use crate::sys::pid::{PidGuard, effective_pid_path};
-use crate::sys::upgrade::Upgrade;
 use pingora::apps::HttpServerOptions;
 use pingora::listeners::TcpSocketOptions;
 use pingora::protocols::TcpKeepalive;
 
 pub fn bootstrap(pid_file: Option<String>) -> Result<(), ExitCode> {
-    Upgrade::record_binary();
+    #[cfg(feature = "upgrade")]
+    sys::upgrade::Upgrade::record_binary();
 
     LogTracer::builder().with_max_level(tracing_log::log::LevelFilter::Warn).init().map_err(|e| {
         eprintln!("failed to initialize log tracer: {e}");
@@ -51,7 +58,10 @@ pub fn bootstrap(pid_file: Option<String>) -> Result<(), ExitCode> {
         ExitCode::Config
     })?;
 
-    let _logger = Logger::init(&config.master.error_log)?;
+    let _logger = Logger::init(&config.master.log)?;
+
+    #[cfg(unix)]
+    sys::open_files::apply(config.master.max_open_files);
 
     server_run(config, pid_file).map_err(|e| {
         eprintln!("Error: {e:#}");
@@ -59,7 +69,6 @@ pub fn bootstrap(pid_file: Option<String>) -> Result<(), ExitCode> {
     })
 }
 
-const GRACE_PERIOD_SECS: u64 = 3;
 const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 // Per-worker upstream connection budget times a safety factor. The pingora
@@ -78,16 +87,66 @@ const MAX_UPSTREAM_RETRIES: usize = 3;
 const KEEPALIVE_REQUEST_LIMIT: u32 = 10_000;
 const H2_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), String> {
-    let pid_path = effective_pid_path(pid_file.as_deref(), Some(get_config_path()));
+/// Fails when the address of a listener is already taken by another process. A Unix socket
+/// that accepts a connection is in use; one that refuses it was left behind and is replaced
+/// when the listener binds.
+fn ensure_listeners_bindable(config: &OphanConfig) -> Result<(), String> {
+    for gateway in config.gateways.values() {
+        for listener in &gateway.listeners {
+            match &listener.address {
+                ListenerAddress::Tcp(addr) => {
+                    std::net::TcpListener::bind(addr)
+                        .map_err(|e| format!("listener '{}' cannot listen on {addr}: {e}", listener.name))?;
+                },
+                #[cfg(unix)]
+                ListenerAddress::Uds(path) => {
+                    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                        return Err(format!(
+                            "listener '{}' cannot listen on unix:{path}: another process is listening on it",
+                            listener.name
+                        ));
+                    }
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upgrade socket, whether this process takes over from a running one, and the PID file
+/// path (`None` in builds without zero-downtime upgrade).
+#[cfg(feature = "upgrade")]
+fn upgrade_setup(pid_file: Option<String>) -> Result<(String, bool, Option<std::path::PathBuf>), String> {
+    use crate::sys::pid::effective_pid_path;
+    use crate::sys::upgrade::Upgrade;
+
+    let pid_path = effective_pid_path(pid_file.as_deref(), Some(config::get_config_path()));
     let run_dir = pid_path.parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
     if let Some(ref dir) = run_dir {
         std::fs::create_dir_all(dir).map_err(|e| format!("failed to create pid directory '{}': {e}", dir.display()))?;
     }
 
     let upgrade_sock = Upgrade::socket_path(run_dir.unwrap_or_else(|| std::path::PathBuf::from(".")));
+    Ok((
+        upgrade_sock.to_string_lossy().into_owned(),
+        Upgrade::is_child(),
+        Some(pid_path),
+    ))
+}
 
-    let opt = Opt { upgrade: Upgrade::is_child(), ..Default::default() };
+#[cfg(not(feature = "upgrade"))]
+fn upgrade_setup(_pid_file: Option<String>) -> Result<(String, bool, Option<std::path::PathBuf>), String> {
+    Ok((String::new(), false, None))
+}
+
+fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), String> {
+    let (upgrade_sock, is_upgrade_child, _pid_path) = upgrade_setup(pid_file)?;
+
+    if !is_upgrade_child {
+        ensure_listeners_bindable(&config)?;
+    }
+
+    let opt = Opt { upgrade: is_upgrade_child, ..Default::default() };
 
     let mut server = Server::new_with_opt_and_conf(
         opt,
@@ -96,8 +155,8 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
             daemon: false,
             pid_file: String::with_capacity(0),
             error_log: None,
-            user: Some(config.master.user.clone()),
-            upgrade_sock: upgrade_sock.to_string_lossy().into_owned(),
+            user: config.master.user.clone(),
+            upgrade_sock,
             // `false`: per-worker threads each get their own runtime and only
             // poll their own task queues — zero cross-thread contention and
             // better cache locality, at the cost of losing steal-driven load
@@ -105,7 +164,7 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
             // uniform HTTP requests.
             work_stealing: false,
             threads: config.master.workers,
-            grace_period_seconds: Some(GRACE_PERIOD_SECS),
+            grace_period_seconds: Some(config.master.shutdown.timeout.as_secs_f64().ceil() as u64),
             graceful_shutdown_timeout_seconds: Some(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
             upstream_keepalive_pool_size: upstream_keepalive_pool_size(config.master.workers),
             max_retries: MAX_UPSTREAM_RETRIES,
@@ -117,7 +176,18 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
     // the PID file is only taken over once that succeeded.
     server.bootstrap();
 
-    let _pid_guard = PidGuard::create(pid_path)?;
+    #[cfg(feature = "upgrade")]
+    let _pid_guard = match _pid_path {
+        Some(path) => Some(crate::sys::pid::PidGuard::create(path)?),
+        None => None,
+    };
+
+    let otlp = config
+        .master
+        .tracing
+        .otlp
+        .as_ref()
+        .and_then(|otlp| OtlpExporter::install(otlp, &config.master.name));
 
     // Build all gateway contexts and create the shared ArcSwap map
     let mut gateway_ctxs = AHashMap::with_capacity(config.gateways.len());
@@ -137,14 +207,14 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
         for (name, gateway) in &config_guard.gateways {
             let ctx_swap = Arc::clone(app_state.gateways.get(name).unwrap());
             let conf = Arc::clone(&server.configuration);
-            let app_gateway = OphanGateway::new(Arc::clone(&ctx_swap), gateway);
+            let app_gateway = OphanGateway::new(Arc::clone(&ctx_swap), gateway, config_guard.master.tracing.propagation);
             let guard = Arc::new(ListenerGuard::new(Arc::clone(&ctx_swap)));
 
-            watched.push(WatchedGateway {
-                name: name.as_str().into(),
-                context: ctx_swap,
-                limiter: app_gateway.pipeline.rate_limiter_store(),
-            });
+            watched.push(WatchedGateway::new(
+                name.as_str(),
+                ctx_swap,
+                app_gateway.pipeline.rate_limiter_store(),
+            ));
 
             server.add_service(gateway_service(name.clone(), gateway, app_gateway, conf, guard));
         }
@@ -156,18 +226,28 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
         }
 
         server.add_service(background_service("housekeeping", Housekeeping::new(watched)));
+        server.add_service(background_service(
+            "config-watcher",
+            ConfigWatcher::new(Arc::clone(&app_state)),
+        ));
 
-        if let Some(metrics) = &config_guard.master.metrics {
-            server.add_service(MetricsApp::service(metrics));
+        if let Some(otlp) = otlp {
+            server.add_service(background_service("otlp-exporter", otlp));
+        }
+
+        if let Some(admin) = &config_guard.master.admin {
+            server.add_service(AdminApp::service(admin));
         }
     }
 
-    #[cfg(unix)]
-    if Upgrade::is_child() {
+    #[cfg(all(unix, feature = "upgrade"))]
+    if is_upgrade_child {
         sys::systemd::Systemd::took_over();
     } else {
         sys::systemd::Systemd::ready();
     }
+
+    lifecycle::mark_started();
 
     server.run(RunArgs {
         #[cfg(unix)] // Shutdown signal only available on unix systems
@@ -177,7 +257,7 @@ fn server_run(config: OphanConfig, pid_file: Option<String>) -> Result<(), Strin
     Ok(())
 }
 
-type GatewayService = Service<HttpProxy<OphanGateway>>;
+type GatewayService = Service<GatewayApp>;
 
 fn gateway_service(
     name: ImmerStr,
@@ -186,6 +266,7 @@ fn gateway_service(
     conf: Arc<ServerConf>,
     guard: Arc<ListenerGuard>,
 ) -> GatewayService {
+    let context = Arc::clone(&app_gateway.app_context);
     let mut proxy = HttpProxy::new(app_gateway, conf);
     proxy.handle_init_modules();
 
@@ -200,7 +281,7 @@ fn gateway_service(
     server_options.h2_idle_timeout = Some(H2_IDLE_TIMEOUT);
     proxy.server_options = Some(server_options);
 
-    let mut proxy_service = Service::new(name.to_string(), proxy);
+    let mut proxy_service = Service::new(name.to_string(), GatewayApp::new(proxy, context));
 
     proxy_service.endpoints().set_pre_tls_callback(guard);
 

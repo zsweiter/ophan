@@ -17,8 +17,8 @@ use ophan_net::{
 };
 
 use crate::{
-    gateway::{ErrorKind, GatewayError, OphanCtx},
-    middlewares::FilterAction,
+    gateway::{ErrorKind, GatewayError},
+    middlewares::{FilterAction, PolicyScope},
 };
 
 pub use context::{AuthContext, RefreshedTokens};
@@ -78,8 +78,29 @@ impl Default for TokenSource {
 /// Defines where refreshed tokens should be injected.
 #[derive(Debug, Clone)]
 pub enum TokenDestination {
-    Header { name: HeaderName },
-    Cookie { name: String, path: String },
+    Header {
+        name: HeaderName,
+    },
+    Cookie {
+        name: String,
+        path: String,
+        secure: bool,
+        http_only: bool,
+        same_site: cookies::SameSite,
+    },
+}
+
+impl TokenDestination {
+    /// A `Secure`, `HttpOnly`, `SameSite=Strict` cookie on path `/`.
+    pub fn cookie(name: impl Into<String>) -> Self {
+        Self::Cookie {
+            name: name.into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: cookies::SameSite::Strict,
+        }
+    }
 }
 
 /// Successful authentication result.
@@ -149,7 +170,7 @@ impl AuthMiddleware {
     /// request URI, or `https` when the URI carries none.
     ///
     /// Prefer [`Self::on_request_with_scheme`] when the scheme is known.
-    pub async fn on_request(&self, request: &RequestParts, config: &AuthConfig, ctx: &mut OphanCtx) -> FilterAction {
+    pub async fn on_request(&self, request: &RequestParts, config: &AuthConfig, ctx: &mut PolicyScope<'_>) -> FilterAction {
         let scheme = request.uri.scheme_str().unwrap_or("https");
         self.on_request_with_scheme(request, scheme, config, ctx).await
     }
@@ -162,7 +183,7 @@ impl AuthMiddleware {
         request: &RequestParts,
         scheme: &str,
         config: &AuthConfig,
-        ctx: &mut OphanCtx,
+        ctx: &mut PolicyScope<'_>,
     ) -> FilterAction {
         if let Some(skip_pattern) = config.skip_patterns.as_ref()
             && skip_pattern.is_match(request.uri.path().as_bytes())
@@ -172,7 +193,7 @@ impl AuthMiddleware {
 
         match self.authenticate_request(request, scheme, config).await {
             Ok(auth) => {
-                ctx.policies.auth = Some(AuthContext::new(auth.claims, auth.refresh));
+                ctx.policies.auth = Some(Box::new(AuthContext::new(auth.claims, auth.refresh)));
 
                 FilterAction::Continue
             },
@@ -256,6 +277,7 @@ impl AuthMiddleware {
             ophan_auth::Error::RefreshBusy => {
                 GatewayError::explain(ErrorKind::ServiceUnavailable, "token refresh temporarily unavailable")
             },
+            ophan_auth::Error::RefreshRejected => auth_error_to_gateway(err),
             _ => GatewayError::from(StatusCode::UNAUTHORIZED),
         })?;
 
@@ -445,12 +467,12 @@ fn inject_token(res: &mut ResponseParts, target: &TokenDestination, token: &str,
             }
         },
 
-        TokenDestination::Cookie { name, path } => {
+        TokenDestination::Cookie { name, path, secure, http_only, same_site } => {
             let mut cookie = Cookie::new(name.as_str(), token);
             cookie.set_path(path);
-            cookie.set_secure(true);
-            cookie.set_http_only(true);
-            cookie.set_same_site(cookies::SameSite::Strict);
+            cookie.set_secure(*secure);
+            cookie.set_http_only(*http_only);
+            cookie.set_same_site(*same_site);
 
             if let Some(ttl) = expires_in {
                 cookie.set_max_age(ttl);
@@ -491,8 +513,8 @@ mod tests {
             sources: Box::new([TokenSource::bearer()]),
             refresh_sources: Some(TokenSource::refresh()),
             dpop_source: None,
-            inject_access_token_into: Box::new([TokenDestination::Cookie { name: "access".into(), path: "/".into() }]),
-            inject_refresh_token_into: Box::new([TokenDestination::Cookie { name: "refresh".into(), path: "/".into() }]),
+            inject_access_token_into: Box::new([TokenDestination::cookie("access")]),
+            inject_refresh_token_into: Box::new([TokenDestination::cookie("refresh")]),
             token_ttl: None,
             refresh_token_ttl: None,
             skip_patterns: None,
@@ -650,7 +672,7 @@ mod tests {
         let mut response = ResponseParts::build(StatusCode::OK, None).unwrap();
         inject_token(
             &mut response,
-            &TokenDestination::Cookie { name: "access".into(), path: "/".into() },
+            &TokenDestination::cookie("access"),
             "token",
             Some(Duration::from_secs(900)),
         );

@@ -53,24 +53,27 @@ See the [Core Model](/core-model) guide for a deep dive.
 ## Feature Status
 
 <span class="badge-legend">
+    <span class="status-badge badge-stable">Available</span> implemented and covered by tests
     <span class="status-badge badge-dev">In development</span> being actively built
     <span class="status-badge badge-planned">Planned</span> specified but not implemented yet
 </span>
 
 | Capability                     | Status                                                     |
 | ------------------------------ | ---------------------------------------------------------- |
-| HTTP/1.1, HTTP/2, WebSocket    | <span class="status-badge badge-dev">In development</span> |
-| gRPC                           | <span class="status-badge badge-dev">In development</span> |
-| Unix Domain Sockets            | <span class="status-badge badge-dev">In development</span> |
+| HTTP/1.1, HTTP/2 (h2, h2c)     | <span class="status-badge badge-stable">Available</span> |
+| WebSocket, gRPC                | <span class="status-badge badge-dev">In development</span> |
+| Unix Domain Sockets            | <span class="status-badge badge-stable">Available</span> |
 | TLS / mTLS                     | <span class="status-badge badge-dev">In development</span> |
 | Network filtering (XDP)        | <span class="status-badge badge-dev">In development</span> |
-| JWT / OAuth2 authentication    | <span class="status-badge badge-dev">In development</span> |
+| JWT / OAuth2 authentication    | <span class="status-badge badge-stable">Available</span> |
 | WAF (OWASP anomaly scoring)    | <span class="status-badge badge-dev">In development</span> |
-| Rate limiting                  | <span class="status-badge badge-dev">In development</span> |
-| CORS & security headers        | <span class="status-badge badge-dev">In development</span> |
-| Load balancing & health checks | <span class="status-badge badge-dev">In development</span> |
-| Static file serving            | <span class="status-badge badge-dev">In development</span> |
-| Dynamic service discovery      | <span class="status-badge badge-planned">Planned</span>    |
+| Rate limiting                  | <span class="status-badge badge-stable">Available</span> |
+| CORS & security headers        | <span class="status-badge badge-stable">Available</span> |
+| Load balancing, health checks, circuit breaking | <span class="status-badge badge-stable">Available</span> |
+| Static file serving            | <span class="status-badge badge-stable">Available</span> |
+| DNS service discovery          | <span class="status-badge badge-stable">Available</span> |
+| Logs, metrics, tracing, probes | <span class="status-badge badge-stable">Available</span> |
+| Kubernetes / Consul discovery  | <span class="status-badge badge-planned">Planned</span>    |
 | RBAC / ABAC authorization      | <span class="status-badge badge-planned">Planned</span>    |
 
 ---
@@ -106,28 +109,35 @@ Ophan is engineered for high-throughput, low-latency API proxying through four c
 
 ### Reverse proxy: Ophan vs NGINX vs Pingora
 
-One route proxying to a Go HTTP backend that answers 3 bytes, on the same machine, with
-64 keep-alive client connections. Each proxy is pinned to the same 4 CPU threads (2 physical
-cores of an Intel i5-12500H laptop), the backend and the load generator ([`hey`](https://github.com/rakyll/hey))
-to other cores. "CPU / request" is the proxy's own CPU time divided by the requests it served,
-which does not depend on how fast the load generator is.
+One route proxying to a Go HTTP backend that answers `pong`, on the same machine, with 64
+keep-alive client connections. Each proxy is pinned to the same 4 CPU threads (2 physical cores
+of an Intel i5-12500H laptop), the backend and the load generator
+([`wrk`](https://github.com/wg/wrk), 8 threads) to other cores. Each row is the average of
+3 runs of 15 seconds. "CPU / request" is the proxy's own CPU time divided by the requests it
+served, which does not depend on how fast the load generator is.
 
 | Proxy                                                      | Requests/s | p50     | p99     | CPU / request | RSS      |
 | ---------------------------------------------------------- | ---------- | ------- | ------- | ------------- | -------- |
-| NGINX, upstream `keepalive`                                | 47,504     | 1.00 ms | 5.30 ms | 54 µs         | 24.5 MiB |
-| NGINX, default `proxy_pass`                                | 23,828     | 2.50 ms | 6.00 ms | 153 µs        | 24.1 MiB |
-| Pingora, minimal proxy                                     | 34,708     | 1.70 ms | 4.75 ms | 96 µs         | 25.1 MiB |
-| **Ophan** (rate limit, rewrite, metrics, security headers) | 27,710     | 2.15 ms | 5.45 ms | 134 µs        | 28.8 MiB |
+| NGINX, upstream `keepalive`                                | 192,233    | 0.30 ms | 1.37 ms | 19.5 µs       | 26.2 MiB |
+| NGINX, default `proxy_pass`                                | 64,704     | 0.98 ms | 1.84 ms | 61.2 µs       | 26.0 MiB |
+| Pingora 0.9.1, minimal proxy                               | 88,715     | 0.71 ms | 1.18 ms | 43.9 µs       | 13.3 MiB |
+| **Ophan** (rate limit, rewrite, metrics, security headers) | 91,554     | 0.67 ms | 1.41 ms | 43.0 µs       | 26.2 MiB |
 
 What the numbers say:
 
+- Ophan, with routing, policies, metrics and security headers, costs the same CPU per request
+  as a minimal Pingora proxy that only forwards. Ophan keeps upstream connections per worker
+  thread and avoids cross-thread wake-ups when a connection goes back to the pool, which pays
+  for the work its own features add.
 - With its default configuration, NGINX opens a new connection to the backend for every
-  request; Ophan reuses upstream connections out of the box and is faster than that setup.
-- NGINX configured with an upstream `keepalive` pool is the most efficient proxy for this
-  minimal workload.
-- Most of Ophan's cost is Pingora's own per-request cost; Ophan's routing, policies, metrics
-  and headers add about 37 µs per request on top of it. Rate limiting and URL rewriting are
-  below the measurement noise.
+  request; Ophan reuses upstream connections out of the box and serves about 40% more
+  requests with 30% less CPU per request than that setup.
+- NGINX configured with an upstream `keepalive` pool is still the most efficient proxy for
+  this minimal workload, at about half the CPU per request. Most of the difference is the
+  async Rust runtime itself, which a minimal Pingora proxy pays as well.
+- The laptop ran hot (above 90 °C) for every run, so absolute numbers are lower than on a
+  cooled server; all proxies ran under the same conditions, and the runs of each proxy were
+  within a few percent of each other.
 
 NGINX configuration used:
 
@@ -157,7 +167,7 @@ much smaller share of the total.
 | Principle             | Core Idea                                                                       |
 | --------------------- | ------------------------------------------------------------------------------- |
 | **Simplicity**        | Clean, HCL-inspired syntax — no complex YAML or XML configurations.             |
-| **Performance**       | Sub-millisecond overhead on the hot path outperforming legacy proxies.          |
+| **Performance**       | Sub-millisecond proxying with upstream connection reuse by default; full features at the cost of a minimal Pingora proxy. |
 | **Memory Safe**       | Built in Rust — zero buffer overflows, use-after-free, or data races by design. |
 | **Secure by Default** | Strict TLS defaults, secure headers, and zero trust pipeline out of the box.    |
 | **Hot Reload**        | Apply runtime configuration updates without dropping active TCP connections.    |

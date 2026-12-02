@@ -1,10 +1,12 @@
 # ═══════════════════════════════════════════════════════════════
 # Ophan API Gateway — Docker Image (Multi-Architecture)
 # Build:   docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/zsweiter/ophan:latest --push .
-# Run:     docker run -d -p 80:80 \
-#            -v ophan-config:/etc/ophan -v ophan-www:/var/www -v ophan-logs:/var/log/ophan \
-#            -v ophan-run:/run/ophan \
+# Run:     docker run -d -p 80:80 --log-opt max-size=10m --log-opt max-file=3 \
+#            -v ophan-config:/etc/ophan -v ophan-www:/var/www -v ophan-run:/run/ophan \
 #            ghcr.io/zsweiter/ophan:latest
+#
+# The image is built without the `upgrade` feature: no PID file and no in-place binary
+# upgrade, a new version is a new container. Logs go to stdout/stderr.
 # ═══════════════════════════════════════════════════════════════
 
 FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-1.94 AS chef
@@ -52,15 +54,15 @@ RUN case "${TARGETARCH}" in \
         *) echo "Unsupported target: ${TARGETARCH}"; exit 1 ;; \
     esac
 
-RUN TARGET=$(cat /.target) && cargo chef cook --release --zigbuild --target "$TARGET" --recipe-path recipe.json
+RUN TARGET=$(cat /.target) && cargo chef cook --release --zigbuild --target "$TARGET" --no-default-features --recipe-path recipe.json
 
 COPY . .
 RUN TARGET=$(cat /.target) \
-    && cargo zigbuild --release --target "$TARGET" --bin ophan \
+    && cargo zigbuild --release --target "$TARGET" --bin ophan --no-default-features \
     && cp "target/$TARGET/release/ophan" /ophan \
     && setcap 'cap_net_bind_service=+ep' /ophan
 
-RUN mkdir -p /rootfs/etc/ophan /rootfs/usr/share/ophan /rootfs/var/www /rootfs/var/log/ophan /rootfs/run/ophan \
+RUN mkdir -p /rootfs/etc/ophan /rootfs/usr/share/ophan /rootfs/var/www /rootfs/run/ophan \
     && cp -R packaging/docker/. /rootfs/etc/ophan/ \
     && cp -R packaging/docker /rootfs/usr/share/ophan/config \
     && cp -R defaults/www/. /rootfs/var/www/
@@ -68,20 +70,21 @@ RUN mkdir -p /rootfs/etc/ophan /rootfs/usr/share/ophan /rootfs/var/www /rootfs/v
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /ophan /usr/local/bin/ophan
+COPY --from=ghcr.io/tarampampam/microcheck:1 /bin/httpcheck /bin/httpcheck
 COPY --from=builder /rootfs/usr/share/ophan /usr/share/ophan
 COPY --from=builder --chown=65532:65532 /rootfs/etc/ophan /etc/ophan
 COPY --from=builder --chown=65532:65532 /rootfs/var/www /var/www
-COPY --from=builder --chown=65532:65532 /rootfs/var/log/ophan /var/log/ophan
 COPY --from=builder --chown=65532:65532 /rootfs/run/ophan /run/ophan
 
 USER 65532:65532
 
 ENV CONFIG_PATH=/etc/ophan/master.conf
 ENV OPHAN_CONFIG_SEED_DIR=/usr/share/ophan/config
-ENV OPHAN_PID_FILE=/tmp/ophan/ophan.pid
 
-VOLUME ["/etc/ophan", "/var/www", "/var/log/ophan", "/run/ophan"]
+VOLUME ["/etc/ophan", "/var/www", "/run/ophan"]
 
-EXPOSE 80
+EXPOSE 80 9090
+
+HEALTHCHECK --interval=5m --timeout=3s --start-period=30s --start-interval=1s CMD ["httpcheck", "http://localhost:9090/readyz"]
 
 ENTRYPOINT ["/usr/local/bin/ophan"]

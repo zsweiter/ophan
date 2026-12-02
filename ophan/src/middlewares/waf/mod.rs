@@ -5,7 +5,7 @@ pub use context::WafContext;
 use ophan_net::proxy::RequestParts;
 use ophan_sec::l7::{WafConfig, WafEngine};
 
-use crate::{gateway::OphanCtx, middlewares::FilterAction};
+use crate::middlewares::{FilterAction, PolicyScope};
 
 #[derive(Default)]
 pub struct WafEngineMiddleware {
@@ -17,7 +17,7 @@ impl WafEngineMiddleware {
         Self { engine: WafEngine::default() }
     }
 
-    pub fn on_request(&self, _request: &RequestParts, _config: &WafConfig, _ctx: &mut OphanCtx) -> FilterAction {
+    pub fn on_request(&self, _request: &RequestParts, _config: &WafConfig, _ctx: &mut PolicyScope<'_>) -> FilterAction {
         FilterAction::Continue
     }
 
@@ -26,7 +26,7 @@ impl WafEngineMiddleware {
         _request: &RequestParts,
         _body: &[u8],
         _config: &WafConfig,
-        _ctx: &mut OphanCtx,
+        _ctx: &mut PolicyScope<'_>,
     ) -> FilterAction {
         FilterAction::Continue
     }

@@ -51,7 +51,7 @@ PACKAGE_DIR := $(DIST_DIR)/$(PACKAGE_FILE)
 
 .PHONY: \
 	all build build-xdp clean run \
-	fmt lint check test fix \
+	fmt lint lint-all check test blackbox fix \
 	ci \
 	package \
 	package-linux package-macos package-all \
@@ -82,13 +82,20 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 lint:
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --all-targets --all-features --exclude ophan-bpf -- -D warnings
 
+lint-all:
+	$(CARGO) clippy --all-targets --all-features -- -D warnings
 check:
 	$(CARGO) check --all-targets
 
 test:
 	$(CARGO) test --all --all-targets --exclude ophan-bpf
+
+# Black-box end-to-end suite against the release binary; not part of `test`. Needs uv.
+# Pass arguments with ARGS, for example: make blackbox ARGS="--levels 0-2" or ARGS="-k circuit"
+blackbox: build
+	cd tests/blackbox && uv run pytest $(ARGS)
 
 fix:
 	$(CARGO) fmt --all

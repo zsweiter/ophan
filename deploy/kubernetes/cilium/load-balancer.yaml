@@ -1,0 +1,44 @@
+# Exposes ophan with a LoadBalancer address from Cilium LB IPAM, without a cloud load
+# balancer. Requires Cilium with LB IPAM, plus L2 announcements or BGP so the address is
+# reachable from outside the nodes.
+#
+#   kubectl apply -f deploy/kubernetes/cilium/load-balancer.yaml
+apiVersion: cilium.io/v2alpha1
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: ophan
+spec:
+  blocks:
+    - cidr: 192.168.10.240/29
+  serviceSelector:
+    matchLabels:
+      app.kubernetes.io/name: ophan
+---
+# Announces the pool on the local network (Cilium L2 announcements).
+apiVersion: cilium.io/v2alpha1
+kind: CiliumL2AnnouncementPolicy
+metadata:
+  name: ophan
+spec:
+  serviceSelector:
+    matchLabels:
+      app.kubernetes.io/name: ophan
+  loadBalancerIPs: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ophan-public
+  labels:
+    app.kubernetes.io/name: ophan
+spec:
+  type: LoadBalancer
+  # Local keeps the client address, so ophan's access log, rate limits and network
+  # policies see the real client instead of a node address.
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: ophan
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ophan.fullname" . }}-master
+  labels:
+    {{- include "ophan.labels" . | nindent 4 }}
+data:
+  master.conf: |
+    {{- include "ophan.master" . | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ophan.fullname" . }}-gateways
+  labels:
+    {{- include "ophan.labels" . | nindent 4 }}
+data:
+  {{- range $file, $content := .Values.gateways }}
+  {{ $file }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}

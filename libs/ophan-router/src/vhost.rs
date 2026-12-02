@@ -1,4 +1,4 @@
-use ophan_net::http::HttpMethodSet;
+use ophan_net::http::{HttpMethod, HttpMethodSet};
 
 use super::tree::Node;
 
@@ -91,16 +91,50 @@ impl<T> RouteSlot<T> {
     pub fn into_first(self) -> T {
         self.first.value
     }
+
+    /// The methods this path accepts, as an `Allow` header value: `GET, HEAD, POST`.
+    pub fn allow(&self) -> String {
+        const METHODS: [(HttpMethod, &str); 9] = [
+            (HttpMethod::GET, "GET"),
+            (HttpMethod::HEAD, "HEAD"),
+            (HttpMethod::POST, "POST"),
+            (HttpMethod::PUT, "PUT"),
+            (HttpMethod::DELETE, "DELETE"),
+            (HttpMethod::PATCH, "PATCH"),
+            (HttpMethod::OPTIONS, "OPTIONS"),
+            (HttpMethod::TRACE, "TRACE"),
+            (HttpMethod::CONNECT, "CONNECT"),
+        ];
+
+        let standard = self.entries().fold(HttpMethod::NONE, |all, entry| all | entry.methods.standard());
+        let custom = self.entries().flat_map(|entry| entry.methods.custom()).filter_map(|m| std::str::from_utf8(m).ok());
+
+        let names: Vec<&str> = METHODS
+            .iter()
+            .filter(|(flag, _)| standard.contains(*flag))
+            .map(|(_, name)| *name)
+            .chain(custom)
+            .collect();
+        names.join(", ")
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct VirtualHost<T> {
     pub name: String,
+    /// Static and parameter routes, matched first.
     pub tree: Node<RouteSlot<T>>,
+    /// Catch-all routes, matched when `tree` has no route for the path or the method. They
+    /// live apart so `/users/{id}` and `/users/{*rest}` can both be routed.
+    pub catch_all: Node<RouteSlot<T>>,
 }
 
 impl<T> VirtualHost<T> {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), tree: Node::default() }
+        Self {
+            name: name.into(),
+            tree: Node::default(),
+            catch_all: Node::default(),
+        }
     }
 }

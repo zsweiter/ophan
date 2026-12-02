@@ -5,11 +5,22 @@ tags: ["security"]
 order: 400
 ---
 
-Ophan validates identity at the edge using JWT, OAuth2/OIDC, or HMAC-shared secrets.
-
-> **⚠️ In development** — The auth engine is being built. DPoP and OIDC discovery are planned.
+Ophan validates access tokens at the edge: JWTs signed by an OpenID Connect provider (keys from OIDC discovery or a JWKS endpoint), or signed with a shared HMAC secret. It can also renew expired sessions with a refresh token.
 
 ---
+
+## What Each Use Case Needs
+
+Most gateways only validate access tokens. For that, the gateway needs no client credentials; it never talks to the provider as a client.
+
+| Use case                                 | Required                                           | Optional                               |
+| ---------------------------------------- | -------------------------------------------------- | -------------------------------------- |
+| Validate tokens from an OIDC provider    | `issuer`, `audience`                               | `mode "oidc" { }`, `sources`           |
+| Validate tokens from a JWKS endpoint     | `issuer`, `audience`, `mode "jwks" { algorithms }` | `sources`                              |
+| Validate tokens signed with a shared key | `issuer`, `audience`, `mode "static" { key alg }`  | `sources`                              |
+| Also renew sessions with a refresh token | the above, `client_id`, `refresh { }`              | `client_secret` (confidential clients) |
+
+`client_id` and `client_secret` are only used for the refresh flow: Ophan presents them to the token endpoint, and the `id_token` it gets back must carry `client_id` as its audience. Without `client_secret`, Ophan acts as a public client.
 
 ## Minimal Policy
 
@@ -20,33 +31,22 @@ policy auth "default" {
 }
 ```
 
-The gateway assumes OIDC discovery, `Authorization: Bearer`, and JWKS caching by default.
+Keys come from `https://auth.example.com/.well-known/openid-configuration`; the token from `Authorization: Bearer`. The discovery document and the key set are cached and refetched when a token carries an unknown key id.
 
 ## Full Policy
 
 ```hcl
 policy auth "default" {
-    issuer    = "https://auth.example.com"
-    audience  = "api"
-    client_id = "edge"
+    issuer   = "https://auth.example.com"
+    audience = "api"
 
     mode "jwks" {
-        uri        = "http://localhost:4040/v1/oauth/.well-known/jwks.json"  # defaults to issuer discovery
-        ttl        = "1h"
         algorithms = ["RS256", "ES256"]
+        uri        = "https://keys.example.com/jwks.json"   # defaults to <issuer>/.well-known/jwks.json
+        ttl        = "1h"
     }
 
-    # mode "oidc" {
-    #     discovery_url = "unix:///var/run/auth.sock/.well-known/openid-configuration"
-    #     ttl           = "1h"
-    # }
-
-    # mode "static" {
-    #     key = env("JWT_SECRET_KEY")
-    #     alg = "HS256"
-    # }
-
-    dpop_proof = "required"   # auto | required | disabled
+    dpop_proof = "auto"   # auto | required | disabled
 
     sources {
         header {
@@ -62,36 +62,124 @@ policy auth "default" {
     }
 
     exclude_paths = [
-        "src/*",
         "/health",
+        "/public/*",
     ]
 }
 ```
 
 ## Verification Modes
 
-| Mode     | Purpose                                 | Status                                                     |
-| -------- | --------------------------------------- | ---------------------------------------------------------- |
-| `jwks`   | Validate against a remote JWKS endpoint | <span class="status-badge badge-dev">In development</span> |
-| `oidc`   | Discover keys via OIDC configuration    | <span class="status-badge badge-dev">In development</span> |
-| `static` | HMAC / symmetric key, no JWKS fetch     | <span class="status-badge badge-dev">In development</span> |
+`mode` is a block: `mode "<name>" { ... }`. Without one, the policy uses `oidc` with its defaults.
 
-### HMAC (symmetric key)
+| Mode     | Keys                                     | Required     | Optional               | Defaults                                                      |
+| -------- | ---------------------------------------- | ------------ | ---------------------- | ------------------------------------------------------------- |
+| `oidc`   | From the provider's discovery document   | —            | `discovery_url`, `ttl` | `discovery_url = "<issuer>/.well-known/openid-configuration"` |
+| `jwks`   | From a JWKS endpoint                     | `algorithms` | `uri`, `ttl`           | `uri = "<issuer>/.well-known/jwks.json"`                      |
+| `static` | A shared HMAC secret; nothing is fetched | `key`, `alg` | —                      | —                                                             |
 
-For internal services that share a secret, use a static key with an HMAC algorithm:
+`algorithms` lists the only algorithms a token may be signed with, such as `["RS256", "ES256"]`; an unknown name is an error. A field that does not belong to the mode, a missing required field, an unknown mode, `mode = "..."` written as an assignment, or a second `mode` block is a configuration error. So is any key an auth policy does not take.
 
-```text
-mode "static" {
-    key = env("JWT_SECRET_KEY")
-    alg = "HS256"   # or HS384, HS512
+### OIDC discovery
+
+The default; write the block only to change its fields:
+
+```hcl
+mode "oidc" {
+    discovery_url = "http://idp.internal/.well-known/openid-configuration"   # defaults to <issuer>/.well-known/openid-configuration
+    ttl           = "1h"
 }
 ```
 
-No JWKS endpoint is fetched; the token is validated locally against the shared secret.
+To validate tokens, the discovery document only needs `issuer` and `jwks_uri`. `token_endpoint` is used by the refresh flow when `refresh { endpoint }` is not set. When the discovery document or the key set cannot be fetched (the provider is unreachable or answers an error status) or read, requests answer `502` and the failure is logged as a warning; keys already cached keep validating tokens. A failed fetch is retried after 5 seconds, and a token with an unknown key id refetches the key set at most once every 30 seconds.
+
+### JWKS endpoint
+
+```hcl
+mode "jwks" {
+    algorithms = ["RS256"]
+}
+```
+
+Keys come from `<issuer>/.well-known/jwks.json`; set `uri` when the key set lives elsewhere.
+
+### HMAC (shared secret)
+
+```hcl
+mode "static" {
+    key = env("JWT_SECRET_KEY")   # base64 by default; env("JWT_SECRET_KEY", utf8) for a text key
+    alg = "HS256"                 # HS256, HS384 or HS512
+}
+```
+
+Unless it names another format, the key is read as base64, standard or URL-safe, with or without padding, so the output of `openssl rand -base64 32` works as is; an inline string is base64 too. A key kept as plain text is written `env("JWT_SECRET_KEY", utf8)` or `file("/run/secrets/jwt_key", utf8)`. The token is validated locally against the shared secret.
+
+## Secret Values
+
+Secrets can be read from the environment or from a file instead of being written in the configuration:
+
+| Written                  | Resolved from                                                                |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `"value"`                | the inline value                                                             |
+| `env("NAME")`            | the variable `NAME`; if it is not set, the file whose path is in `NAME_FILE` |
+| `env("NAME_FILE")`       | the file whose path is in `NAME_FILE`                                        |
+| `file("/run/secrets/x")` | the file at that path, used as written, like TLS `cert` and `key`            |
+
+`env` and `file` take an optional format, `env("NAME", base64)` or `file("path", base64url)`:
+
+| Format      | The text is                                                                                     |
+| ----------- | ----------------------------------------------------------------------------------------------- |
+| `utf8`      | the secret itself (default); a trailing newline is removed                                      |
+| `base64`    | base64, standard or URL-safe alphabet, padding optional; whitespace and line breaks are ignored |
+| `base64url` | base64 with the URL-safe alphabet only, padding optional                                        |
+
+They are accepted by:
+
+| Field                                                                                             | Default format |
+| ------------------------------------------------------------------------------------------------- | -------------- |
+| `client_secret` in an auth policy, in `auth extends "..." { }` and in a route's inline `auth { }` | `utf8`         |
+| `key` of `mode "static"`                                                                          | `base64`       |
+| `value` of `trusted_proxies { require_header { } }` (see [Listeners](/listeners))                 | `utf8`         |
+
+A secret that decodes to nothing is an error, and so is a value that must be text but does not decode to UTF-8. Setting both `NAME` and `NAME_FILE`, a missing variable, an unknown format and an unreadable or empty file are errors too. Secrets are resolved when the configuration loads and again on every reload, so `ophan -t` reports these errors and a reload picks up a rotated file.
+
+```yaml
+# docker-compose.yml
+services:
+    ophan:
+        environment:
+            JWT_SECRET_KEY_FILE: /run/secrets/jwt_key
+        secrets: [jwt_key]
+secrets:
+    jwt_key:
+        file: ./jwt_key.txt
+```
+
+```yaml
+# Kubernetes: a Secret mounted as a file
+env:
+    - name: OPHAN_CLIENT_SECRET_FILE
+      value: /var/run/secrets/ophan/client-secret
+volumeMounts:
+    - name: oauth
+      mountPath: /var/run/secrets/ophan
+      readOnly: true
+```
+
+A variable filled from a Secret with `valueFrom.secretKeyRef` works the same way with `env("OPHAN_CLIENT_SECRET")`.
+
+## Token Validation
+
+- The signature must verify with a key of the configured mode, and the algorithm must be one the key allows; `alg: none` and HMAC tokens signed with a public key are rejected.
+- `exp` is required. `iat` is optional; when present, it cannot be more than 5 minutes in the future.
+- `iss` must match `issuer` and `aud` must match `audience` when they are configured.
+- `exp` and `nbf` allow 60 seconds of clock skew.
+
+A missing or invalid token answers `401` with a `WWW-Authenticate` challenge.
 
 ## Token Sources
 
-The `sources` block defines where the access token is extracted from:
+The `sources` block defines where the access token is read from, in order:
 
 | Source   | Properties       |
 | -------- | ---------------- |
@@ -99,41 +187,174 @@ The `sources` block defines where the access token is extracted from:
 | `cookie` | `name`, `prefix` |
 | `query`  | `name`, `prefix` |
 
-## Refresh Tokens (planned) <span class="status-badge badge-planned">Planned</span>
+With no `sources` block, the token is read from `Authorization` with the `Bearer` scheme. For [DPoP](/dpop), declare `header { name = "Authorization" }` without a prefix, which accepts both `DPoP` and `Bearer`.
+
+## Refresh Tokens
+
+Access tokens are short-lived on purpose. With a `refresh` block, Ophan renews them itself, so clients don't have to handle the expiry.
+
+The `refresh` block is for Bearer sessions. DPoP-bound tokens are refreshed by the client, which holds the key: see [DPoP](/dpop#refresh-tokens).
+
+When a request arrives:
+
+1. If the access token is valid, the request goes through as usual.
+2. If the access token is missing, expired or has an invalid signature, and the request carries a refresh token, Ophan sends it to the token endpoint (`grant_type=refresh_token`, with `client_id` and, if set, `client_secret`).
+3. If the provider returns new tokens, Ophan validates the new access token. The request then goes through with the new claims, and the new tokens go back to the client in the response, wherever `inject` says.
+4. If the provider rejects the refresh token (`invalid_grant`: expired or revoked), the client gets `401` and has to log in again. If the provider can't be reached or answers with any other error, such as `invalid_client` for wrong client credentials, the client gets `502`.
 
 ```hcl
-refresh {
-    enabled  = false
-    endpoint = "http://localhost:4040/v1/oauth/token"
+policy auth "session" {
+    issuer        = "https://auth.example.com"
+    audience      = "api"
+    client_id     = "edge"
+    client_secret = env("OPHAN_CLIENT_SECRET")   # omit for a public client
 
-    sources {
-        cookie { name = "refresh_token" }
+    refresh {
+        sources { cookie { name = "op_refresh" } }   # where the refresh token is read from
+        inject { ... }                               # where the new tokens are sent
     }
+}
+```
 
-    inject {
-        access_token {
-            header { name = "X-Access-Token" }
-            cookie {
-                name      = "op_token"
-                path      = "/"
-                http_only = true
-                secure    = true
-                same_site = "Lax"
+The block turns the refresh flow on. Both of its other fields are optional:
+
+| Field      | Default                                                                                                                                                    |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`  | `true`; `false` keeps the block but turns the flow off                                                                                                     |
+| `endpoint` | the `token_endpoint` of the discovery document: the `oidc` mode's `discovery_url`, or `<issuer>/.well-known/openid-configuration` with `jwks` and `static` |
+
+A `refresh` block without `client_id` is a configuration error. `refresh.sources` takes a single source.
+
+### Inject: returning the new tokens
+
+`inject` decides where the refreshed tokens go in the **response to the client**, so the next request carries them. `access_token` and `refresh_token` each list one or more destinations:
+
+| Destination | Response field                    | Typical client                      |
+| ----------- | --------------------------------- | ----------------------------------- |
+| `header`    | `<name>: <token>`                 | mobile apps, CLIs, server-to-server |
+| `cookie`    | `Set-Cookie: <name>=<token>; ...` | browsers                            |
+
+Cookie attributes:
+
+| Attribute   | Default    | Notes                                                              |
+| ----------- | ---------- | ------------------------------------------------------------------ |
+| `name`      | (required) |                                                                    |
+| `path`      | `"/"`      | narrow it for the refresh cookie, e.g. `"/auth"`                   |
+| `secure`    | `true`     | only sent over HTTPS                                               |
+| `http_only` | `true`     | not readable from JavaScript                                       |
+| `same_site` | `"Strict"` | `"Strict"`, `"Lax"` or `"None"`; `"None"` requires `secure = true` |
+
+`Max-Age` comes from the provider: `expires_in` for the access token, and `refresh_expires_in` for the refresh token. If the provider doesn't send `refresh_expires_in`, the refresh cookie lasts for the browser session. The refresh token is injected only when the provider issues a new one (rotation).
+
+Nothing is injected on requests that did not need a refresh.
+
+### Web: a browser app with cookies
+
+The browser never handles tokens: both live in `HttpOnly` cookies that JavaScript cannot read, which protects them from XSS. The frontend just calls the API, and the browser sends the cookies.
+
+```hcl
+policy auth "web" {
+    issuer        = "https://auth.example.com"
+    audience      = "api"
+    client_id     = "web-gateway"
+    client_secret = env("OPHAN_CLIENT_SECRET")
+
+    sources { cookie { name = "op_token" } }
+
+    refresh {
+        sources { cookie { name = "op_refresh" } }
+
+        inject {
+            access_token {
+                cookie { name = "op_token" same_site = "Lax" }
+            }
+            refresh_token {
+                cookie { name = "op_refresh" path = "/api" same_site = "Strict" }
             }
         }
     }
 }
 ```
 
+What happens when the access token has expired:
+
+```text
+GET /api/orders
+Cookie: op_token=<expired>; op_refresh=<refresh>
+
+HTTP/1.1 200 OK
+Set-Cookie: op_token=<new access>; Path=/; Max-Age=600; SameSite=Lax; Secure; HttpOnly
+Set-Cookie: op_refresh=<new refresh>; Path=/api; Max-Age=86400; SameSite=Strict; Secure; HttpOnly
+```
+
+- **`same_site = "Lax"`** on the access cookie keeps the session when the user arrives from a link on another site. Use `"Strict"` if the app is never entered from external links.
+- **The refresh cookie** uses `"Strict"` and a narrow `path`, so the browser sends it on as few requests as possible.
+- **Cross-site frontends**: when the frontend is served from another site than the API, the cookies need `same_site = "None"`, and the frontend has to send credentials (`fetch(url, { credentials: "include" })`).
+- **The first login** (authorization code flow) is not handled by Ophan: your login backend sets the first `op_token` and `op_refresh` cookies with the same names.
+
+### Mobile: an app with headers
+
+Native apps keep tokens in secure storage (Keychain on iOS, Keystore on Android) and send them in headers. Ophan returns the new tokens in response headers; the app replaces what it has stored whenever they appear.
+
+```hcl
+policy auth "mobile" {
+    issuer    = "https://auth.example.com"
+    audience  = "api"
+    client_id = "mobile-app"            # public client: no client_secret
+
+    sources { header { name = "Authorization" prefix = "Bearer " } }
+
+    refresh {
+        sources { header { name = "X-Refresh-Token" } }
+
+        inject {
+            access_token  { header { name = "X-Access-Token" } }
+            refresh_token { header { name = "X-Refresh-Token" } }
+        }
+    }
+}
+```
+
+The app sends both tokens on every request:
+
+```text
+GET /api/orders
+Authorization: Bearer <expired>
+X-Refresh-Token: <refresh>
+
+HTTP/1.1 200 OK
+X-Access-Token: <new access>
+X-Refresh-Token: <new refresh>
+```
+
+On the client, after each response:
+
+```kotlin
+response.header("X-Access-Token")?.let { tokenStore.saveAccessToken(it) }
+response.header("X-Refresh-Token")?.let { tokenStore.saveRefreshToken(it) }
+```
+
+If the refresh token itself has expired, the response is `401` and the app sends the user to log in again.
+
+A gateway serving both web and mobile clients uses one policy for each, assigned to their own routes or hosts, since each policy reads its refresh token from a single source.
+
+### What the upstream receives
+
+The upstream receives the claims of the new token in `x-user-claims`. The request's original headers and cookies are forwarded as they came, so they still hold the expired token. An upstream behind Ophan should trust `x-user-claims` and not validate the token again. Ophan removes any `x-user-claims` header sent by the client.
+
 ## Claims
 
-A validated token is decoded into claims that can be propagated upstream:
+A validated token is decoded into claims that later stages use, such as the rate limiter's token identifier (`identifier = "token:sub"`):
 
-- `sub`, `exp`, `iat`, `nbf`, `iss`, `aud`, `jti`, `scope`
-- `extra_data` — additional custom claims
+- `exp` (required), `sub`, `iat`, `nbf`, `iss`, `aud`, `jti`, `scope`
+- any other claim, such as `client_id` or `roles`, kept as is
 
-```rust
-ctx.auth = Some(AuthContext { claims, user });
+Tokens without `sub`, such as some client-credentials tokens, are accepted; a limiter keyed on `token:sub` falls back to the client IP for them.
+
+The upstream receives the claims in the `x-user-claims` header: base64url-encoded JSON (no padding) with `user_id` (the `sub`, when present), `scope`, and every non-standard claim.
+
+```json
+{ "user_id": "user-42", "scope": "orders:read", "roles": ["admin"] }
 ```
 
 ## Assigning to Routes

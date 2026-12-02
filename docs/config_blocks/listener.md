@@ -6,7 +6,7 @@ listeners  {
     # Minimal https listener
     listener "ingress-https" {
         address = ":443" # valid values like tcp://127.0.1.0:80, or only ip:port or :port, or unix path
-        protocols = ["https"] # support http2, grpc (planed), ws, wss
+        protocols = ["https"] # support http2, grpc (planned), ws, wss
 
         # Required when protocol is https, wss
         tls {
@@ -46,7 +46,7 @@ listeners {
             client_auth = "optional"
             client_ca = "/etc/certs/ca.pem"
 
-            # Optional (planed)
+            # Optional (planned)
             ciphers = [
                 "TLS_AES_256_GCM_SHA384"
             ]
@@ -83,20 +83,22 @@ listeners {
             # Optional: trust the edge only on requests carrying this exact header
             require_header {
                 name  = "X-Origin-Secret"
-                value = "change-me"
+                value = env("ORIGIN_SECRET") # o file("/run/secrets/origin"), or ad string
             }
         }
 
-        # Optional (planed)
+        # Optional
         limits {
             connections = 100000
             request_size = "10mb"
+            header_size = "64kb"
         }
 
-        # Optional (planed)
+        # Optional
         timeouts {
             idle = "60s"
             keepalive = "30s"
+            header = "30s"
         }
     }
 }

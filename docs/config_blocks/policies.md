@@ -24,25 +24,29 @@ gateway defaults:
 policy auth "default" {
     issuer = "https://auth.example.com"
     audience = "api"
-    client_id = "edge"
 
+    # only for the refresh flow; validating tokens needs neither
+    client_id = "edge"
+    client_secret = env("OPHAN_CLIENT_SECRET") # or file("/run/secrets/client_secret"); omit for a public client
+
+    # mode is a block; without one the policy uses oidc
     mode "jwks" {
-        uri = "http://localhost:4040/v1/oauth/.well-known/jwks.json" # optional if omited joined with issuer
-        ttl = "1h"
-        algorithms = ["RS256", "ES256"]
+        algorithms = ["RS256", "ES256"] # required
+        uri = "http://localhost:4040/v1/oauth/.well-known/jwks.json" # optional, defaults to <issuer>/.well-known/jwks.json
+        ttl = "1h" # optional
     }
 
     # mode "oidc" {
-    #   discovery_url = "unix:///var/run/auth.sock/.well-known/openid-configuration" # optional if omited joined with issuer
-    #   ttl = 1h
+    #   discovery_url = "unix:///var/run/auth.sock/.well-known/openid-configuration" # optional, defaults to <issuer>/.well-known/openid-configuration
+    #   ttl = "1h" # optional
     # }
 
     # mode "static" {
-    #   key = env("JWT_SECRET_KEY")
-    #   alg = "HS256"
+    #   key = env("JWT_SECRET_KEY") # required; base64 by default, env("JWT_SECRET_KEY", utf8) for a text key; file("/path") also works
+    #   alg = "HS256" # required: HS256 | HS384 | HS512
     # }
 
-    dpop_poof = "required"    # auto | required | false | "disabled"
+    dpop_proof = "required"    # auto | required | disabled
 
     sources {
         header {
@@ -57,16 +61,18 @@ policy auth "default" {
         }
     }
 
+    # needs client_id; the block turns the refresh flow on
     refresh {
-        enabled = false
-        endpoint = "http://localhost:4040/v1/oauth/token"
+        # enabled = false # optional, defaults to true
+        # endpoint = "http://localhost:4040/v1/oauth/token" # optional, defaults to the discovered token_endpoint
 
         sources {
             cookie {
                 name = "refresh_token"
             }
         }
-        # destination of new tokens, have varios ways because in mobile is best idea parse headers, in web only cookie
+        # where the refreshed tokens go in the response: cookies for browsers, headers for mobile apps
+        # cookie defaults: path = "/", secure = true, http_only = true, same_site = "Strict"
         inject {
             access_token {
                 header { name = "X-Access-Token" }

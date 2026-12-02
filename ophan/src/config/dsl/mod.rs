@@ -70,25 +70,32 @@ fn read_config_file(path: &PathBuf) -> Result<String, ConfigError> {
     fs::read_to_string(path).map_err(|e| ConfigError::from(e).with_file(path))
 }
 
+/// Notices when a configuration file changes, by modification time or by contents, so a
+/// file replaced through a symlink (Kubernetes ConfigMaps) or restored with an older
+/// timestamp is still seen as changed.
 #[derive(Debug, Clone)]
 pub struct ConfigFileTracker {
     pub path: PathBuf,
     pub last_mtime: SystemTime,
+    pub fingerprint: u64,
 }
 
 impl ConfigFileTracker {
     pub fn new(path: PathBuf) -> Result<Self, ConfigError> {
-        let mtime = fs::metadata(&path)?.modified()?;
-        Ok(Self { path, last_mtime: mtime })
+        let (last_mtime, fingerprint) = Self::snapshot(&path)?;
+        Ok(Self { path, last_mtime, fingerprint })
+    }
+
+    fn snapshot(path: &std::path::Path) -> Result<(SystemTime, u64), ConfigError> {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+        let mtime = fs::metadata(path)?.modified()?;
+        let contents = fs::read(path)?;
+        Ok((mtime, BuildHasherDefault::<DefaultHasher>::default().hash_one(&contents)))
     }
 
     pub fn has_changed(&self) -> Result<bool, ConfigError> {
-        let current = fs::metadata(&self.path)?.modified()?;
-        Ok(current > self.last_mtime)
-    }
-
-    pub fn refresh_mtime(&mut self) -> Result<(), ConfigError> {
-        self.last_mtime = fs::metadata(&self.path)?.modified()?;
-        Ok(())
+        let (mtime, fingerprint) = Self::snapshot(&self.path)?;
+        Ok(mtime != self.last_mtime || fingerprint != self.fingerprint)
     }
 }

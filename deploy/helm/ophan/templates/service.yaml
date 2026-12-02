@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ophan.fullname" . }}
+  labels:
+    {{- include "ophan.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if and .Values.service.externalTrafficPolicy (ne .Values.service.type "ClusterIP") }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  selector:
+    {{- include "ophan.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if .Values.adminService.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ophan.fullname" . }}-admin
+  labels:
+    {{- include "ophan.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+  {{- with .Values.adminService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.adminService.type }}
+  selector:
+    {{- include "ophan.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ .Values.master.admin.port }}
+      targetPort: admin
+      protocol: TCP
+{{- end }}

@@ -14,14 +14,36 @@ use std::time::Duration;
 use crate::config::{ListenerAddress, ListenerConfig};
 use crate::state::AppContext;
 
+/// Time a client has to send a complete request head when `timeouts { header }` is not set.
+pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest request head when `limits { header_size }` is not set.
+pub const DEFAULT_MAX_HEADER_SIZE: u64 = 64 * 1024;
+
 /// Runtime settings of one listener.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ListenerRuntime {
     pub firewall: Option<Arc<ListenerFirewall>>,
     pub trusted_proxies: Option<Arc<TrustedProxies>>,
     pub keepalive: Option<Duration>,
     pub idle: Option<Duration>,
+    pub header_timeout: Duration,
     pub max_request_size: Option<u64>,
+    pub max_header_size: u64,
+}
+
+impl Default for ListenerRuntime {
+    fn default() -> Self {
+        Self {
+            firewall: None,
+            trusted_proxies: None,
+            keepalive: None,
+            idle: None,
+            header_timeout: DEFAULT_HEADER_TIMEOUT,
+            max_request_size: None,
+            max_header_size: DEFAULT_MAX_HEADER_SIZE,
+        }
+    }
 }
 
 impl ListenerRuntime {
@@ -31,7 +53,9 @@ impl ListenerRuntime {
             trusted_proxies: listener.trusted_proxies.clone(),
             keepalive: listener.connection.keepalive_timeout,
             idle: listener.connection.idle_timeout,
+            header_timeout: listener.connection.header_timeout.unwrap_or(DEFAULT_HEADER_TIMEOUT),
             max_request_size: listener.connection.max_request_size.map(|size| size.as_u64()),
+            max_header_size: listener.connection.max_header_size.map_or(DEFAULT_MAX_HEADER_SIZE, |size| size.as_u64()),
         }
     }
 

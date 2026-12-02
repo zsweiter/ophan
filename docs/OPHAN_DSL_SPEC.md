@@ -206,6 +206,36 @@ This means the field accepts any of the listed forms.
 
 ---
 
+# 2.6 Secret Values
+
+Fields that hold a secret accept an inline string, an environment variable or a file:
+
+```hcl
+client_secret = "inline"
+client_secret = env("OPHAN_CLIENT_SECRET")              # falls back to the file in OPHAN_CLIENT_SECRET_FILE
+client_secret = file("/run/secrets/client_secret")      # path used as written
+key           = env("JWT_SECRET_KEY", base64)           # optional format
+```
+
+| Format      | The text is                                                                 |
+| ----------- | --------------------------------------------------------------------------- |
+| `utf8`      | The secret itself (default). A trailing newline is removed                  |
+| `base64`    | Base64, standard or URL-safe alphabet, padding optional, whitespace ignored |
+| `base64url` | Base64 with the URL-safe alphabet only, padding optional                    |
+
+`env("NAME")` reads `NAME`, or the file whose path is in `NAME_FILE` when `NAME` is not set;
+`env("NAME_FILE")` reads that file directly. Secrets are resolved on load and on every
+reload. An empty secret, a value that must be text and does not decode to UTF-8, an unknown
+format, a missing variable and an unreadable file are errors.
+
+| Field                                              | Default format |
+| -------------------------------------------------- | -------------- |
+| auth `client_secret` (policy, `extends`, inline)   | `utf8`         |
+| auth `mode "static" { key }`                       | `base64`       |
+| `trusted_proxies { require_header { value } }`     | `utf8`         |
+
+---
+
 # 3. RESERVED KEYWORDS
 
 These keywords are reserved internally by the Ophan parser and cannot be used as identifiers.
@@ -293,9 +323,55 @@ Defines backend server clusters.
 
 | Property       | Type                                | Required | Description              |
 | -------------- | ----------------------------------- | -------- | ------------------------ |
-| `load_balance` | `String`                            | No       | Load balancing strategy  |
-| `servers`      | `String \| Object \| Array<Object>` | Yes      | Backend targets          |
-| `health_check` | `Object`                            | No       | Active health monitoring |
+| `load_balance` | `String`                            | No       | Load balancing strategy: `round_robin`, `weighted_round_robin`, `ip_hash`, `least_connections` |
+| `servers`      | `String \| Object \| Array<Object>` | One of   | Backend targets          |
+| `discovery`    | `Block`                             | One of   | DNS service discovery    |
+| `health_check` | `Block`                             | No       | Active health monitoring: `health_check { ... }` |
+| `circuit_breaker` | `Block`                          | No       | Ejection of failing servers |
+
+An upstream needs either a static server list or a `discovery` block, not both.
+
+---
+
+## circuit_breaker
+
+```hcl
+circuit_breaker {
+    consecutive_failures = 5
+    failure_statuses     = [502, 503, 504]
+    ejection_time        = "30s"
+    max_ejection_time    = "5m"
+    max_ejection_percent = 50
+    max_requests         = 1000
+}
+```
+
+| Property               | Type        | Default           | Description                                         |
+| ---------------------- | ----------- | ----------------- | --------------------------------------------------- |
+| `consecutive_failures` | `Integer`   | `5`               | Failures in a row that eject a server               |
+| `failure_statuses`     | `[Integer]` | `[502, 503, 504]` | 4xx/5xx upstream statuses counted as failures       |
+| `ejection_time`        | `Duration`  | `30s`             | First ejection, doubled on each new ejection        |
+| `max_ejection_time`    | `Duration`  | `5m`              | Longest ejection                                    |
+| `max_ejection_percent` | `Integer`   | `50`              | Most servers ejected at once, `0` to `100`          |
+| `max_requests`         | `Integer`   | —                 | Requests in flight per server                       |
+
+---
+
+## discovery
+
+```hcl
+discovery {
+    driver           = "dns"
+    dns              = "api.default.svc.cluster.local:8080"
+    refresh_interval = "10s"
+}
+```
+
+| Property           | Type       | Required | Description                                          |
+| ------------------ | ---------- | -------- | ---------------------------------------------------- |
+| `driver`           | `String`   | Yes      | `"dns"`; `"kubernetes"` and `"consul"` are not supported yet |
+| `dns`              | `String`   | Yes      | `name:port`, resolved to every A/AAAA record         |
+| `refresh_interval` | `Duration` | No       | Default `10s`, minimum `1s`                          |
 
 ---
 
@@ -372,6 +448,13 @@ servers = [
 
 ## health_check Schema
 
+```hcl
+health_check {
+    path     = "/healthz"
+    interval = 10s
+}
+```
+
 | Field                 | Type       |
 | --------------------- | ---------- |
 | `path`                | `String`   |
@@ -394,10 +477,80 @@ Defines request routing behavior.
 
 | Property  | Type                 | Required | Description          |
 | --------- | -------------------- | -------- | -------------------- |
-| `hosts`   | `Array<String>`      | No       | Host header filter   |
+| `hosts`   | `Array<String>`      | No       | Hosts served: names, `*.suffix` wildcards, IP addresses or `"*"` for any host. Unset: `localhost`, `*.localhost`, `127.0.0.1` and `::1` only |
 | `methods` | `Array<String>`      | No       | Allowed HTTP methods |
-| `rewrite` | `Map<String,String>` | No       | URL rewrite rules    |
+| `rewrite` | `Block`              | No       | URL rewrite rules (`strip_prefix`, `strip_suffix`, `replace`, `path`, `trailing_slash`), see Rewriting |
+| `headers` | `Block`              | No       | Header rules per stage: `request_ingress`, `request_upstream`, `response_origin`, `response_egress` |
 | `backend` | `BackendTarget`      | Yes      | Route destination    |
+
+---
+
+## headers Block
+
+```hcl
+headers {
+    request_ingress {
+        remove = ["X-Debug"]
+        set    = { "X-Client-Layer" = "edge" }
+    }
+    request_upstream {
+        set    = { "X-Forwarded-By" = "Ophan", "X-User-Id" = "{id}" }
+        append = { "Via" = "1.1 ophan" }
+    }
+    response_origin {
+        remove = ["X-Internal-Cluster-ID"]
+    }
+    response_egress {
+        remove = ["Server"]
+        set    = { "Cache-Control" = "no-store" }
+        append = { "Vary" = "Origin" }
+    }
+}
+```
+
+| Stage              | Applies to                                                                    | Operations                |
+| ------------------ | ----------------------------------------------------------------------------- | ------------------------- |
+| `request_ingress`  | The request as received, before the policies; the changes reach the upstream  | `remove`, `set`           |
+| `request_upstream` | The request sent to the upstream, after the policies; values may use `{param}` | `remove`, `set`, `append` |
+| `response_origin`  | The upstream response, before the gateway adds its own headers                | `remove`, `set`           |
+| `response_egress`  | Every response to the client, including the gateway's own (`401`, `429`, errors), applied last | `remove`, `set`, `append` |
+
+| Operation | Type                    | Effect                                            |
+| --------- | ----------------------- | ------------------------------------------------- |
+| `remove`  | `Array<String>`         | Removes every value of the header                 |
+| `set`     | `Object<String,String>` | Replaces every value of the header with this one  |
+| `append`  | `Object<String,String>` | Adds a value, keeping the values already there    |
+
+Within a stage they apply in that order: `remove`, then `set`, then `append`. Each stage may
+appear once. The following are configuration errors:
+
+- Any operation on `Content-Length` or `Transfer-Encoding`.
+- `set` or `append` on `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE` or `Upgrade`.
+- `Host` in a response stage, removed, appended, or set in `request_ingress`.
+- `Cookie` in a response stage; `Set-Cookie` in a request stage or with `set`.
+- `append` on a single-value header (`Authorization`, `Content-Type`, `Cookie`, `Host`,
+  `Location`, `Server`, `Access-Control-Allow-Origin`, ... see Rewriting for the full list).
+- `inbound_headers`, `outbound_headers` and `add`, replaced by `headers` and `append`.
+
+---
+
+## rewrite Block
+
+```hcl
+rewrite {
+    strip_prefix   = "/api"
+    strip_suffix   = ".json"
+    trailing_slash = "strip"          # strip | ensure | keep
+    replace {
+        "/v1/*"                = "/v2/$1"
+        "^/users/(\d+)/posts$" = "/posts?user=$1"
+    }
+}
+```
+
+`replace` is a block of `"from" = "to"` rules and appears once. Strings have no escape
+sequences, so a regex backslash is written once. `path = "/v2/{id}"` replaces the whole path
+and cannot be combined with `strip_prefix`, `strip_suffix` or `replace`.
 
 ---
 
@@ -482,10 +635,9 @@ waf extends "waf-hardened" {
 Defines a route-local policy.
 
 ```hcl
-headers {
-    add = {
-        "X-Forwarded-By" = "Ophan"
-    }
+auth {
+    issuer   = "https://auth.example.com"
+    audience = "api"
 }
 ```
 
@@ -503,11 +655,46 @@ JWT and identity validation.
 
 ## Schema
 
-| Property   | Type       |
-| ---------- | ---------- |
-| `issuer`   | `String`   |
-| `jwks_uri` | `String`   |
-| `jwks_ttl` | `Duration` |
+| Property        | Type                    | Required |
+| --------------- | ----------------------- | -------- |
+| `issuer`        | `String`                | Yes      |
+| `audience`      | `String`                | Yes      |
+| `mode`          | `Block`                 | No (`oidc`) |
+| `client_id`     | `String`                | With `refresh` |
+| `client_secret` | `Secret` (see 2.6)      | No       |
+| `dpop_proof`    | `String`                | No       |
+| `sources`       | `Block`                 | No       |
+| `refresh`       | `Block`                 | No       |
+| `exclude_paths` | `Array<String>`         | No       |
+
+---
+
+## mode Block
+
+`mode "<name>" { ... }`. Without it, the policy uses `oidc`.
+
+| Mode     | Required     | Optional               |
+| -------- | ------------ | ---------------------- |
+| `oidc`   | —            | `discovery_url`, `ttl` |
+| `jwks`   | `algorithms` | `uri`, `ttl`           |
+| `static` | `key` (`Secret`, base64 by default), `alg` | — |
+
+```hcl
+mode "jwks" {
+    algorithms = ["RS256"]
+}
+```
+
+---
+
+## refresh Block
+
+| Property   | Type      | Default |
+| ---------- | --------- | ------- |
+| `enabled`  | `Boolean` | `true`  |
+| `endpoint` | `String`  | `token_endpoint` from the discovery document |
+| `sources`  | `Block`   | —       |
+| `inject`   | `Block`   | —       |
 
 ---
 
@@ -584,10 +771,16 @@ Cross-Origin Resource Sharing.
 
 Traffic shaping and rate limiting.
 
-| Property     | Type     |
-| ------------ | -------- |
-| `rate`       | `String` |
-| `identifier` | `String` |
+| Property        | Type      |
+| --------------- | --------- |
+| `rate`          | `String`  |
+| `burst`         | `Integer` |
+| `identifier`    | `String`  |
+| `strategy`      | `String`  |
+| `exclude_paths` | `Array`   |
+| `key_seed`      | `Secret`  |
+
+`key_seed` is only valid on the policy, not in a route's `extends` block.
 
 ---
 
@@ -611,16 +804,68 @@ Examples:
 
 ```hcl
 master "ophan-01" {
-    user    = "www-data"
-    workers = "auto"
-
-    pid = "/run/ophan.pid"
-
-    error_log = "/var/log/ophan/error.log"
-
+    workers  = "auto"
     includes = "/etc/ophan/gateways/*.conf"
+
+    user = "www-data"           # optional, pingora daemon mode only
+    pid  = "/run/ophan.pid"     # optional, builds with the `upgrade` feature only
+
+    logging {
+        format = "json"         # "text" (default) | "json"
+        level  = "info"         # error | warn (default) | info | debug | trace
+        output = "stderr"       # "stderr" (default) | "stdout" | "/path/to/file"
+
+        access_log {
+            enabled = true      # default true when the block is present
+            output  = "stdout"  # "stdout" (default) | "stderr" | "/path/to/file"
+        }
+    }
+
+    admin {
+        listen  = "0.0.0.0:9090"   # or "unix:/run/ophan/admin.sock"
+        metrics = "/metrics"       # path | true (= "/metrics") | false
+        health  = true             # true (= /livez, /readyz, /startupz) | prefix | false
+    }
+
+    shutdown {
+        drain_delay = "5s"      # default "0s"
+        timeout     = "10s"     # default "3s"
+    }
+
+    reload {
+        watch = "10s"           # interval | false (default)
+    }
+
+    tracing {
+        propagate = ["w3c", "b3"]   # default ["w3c"]
+
+        otlp {
+            endpoint = "http://otel-collector:4318"
+            sample   = 0.1          # 0..1, default 1
+        }
+    }
 }
 ```
+
+| Entry      | Type       | Description                                                       |
+| ---------- | ---------- | ----------------------------------------------------------------- |
+| `workers`  | `String \| Integer` | `"auto"` or a worker thread count                         |
+| `includes` | `String`   | Glob of gateway files                                             |
+| `user`     | `String`   | Optional; only used by pingora daemon mode                        |
+| `pid`      | `String`   | Optional; ignored with a warning without the `upgrade` feature    |
+| `max_open_files` | `Integer` | Optional; soft limit of open files at startup, at least 64. Default: the hard limit |
+| `logging`      | `Block`    | Process log and access log                                        |
+| `admin`    | `Block`    | Prometheus metrics and health probes; `listen` is required        |
+| `shutdown` | `Block`    | Drain delay and in-flight timeout after `SIGTERM`                 |
+| `reload`   | `Block`    | Watch the configuration files and reload on change                |
+| `tracing`  | `Block`    | W3C / B3 propagation; `otlp` requires `"w3c"` in `propagate`      |
+
+Removed entries are parse errors:
+
+| Removed                        | Replacement                                 |
+| ------------------------------ | ------------------------------------------- |
+| `error_log = "/path"`          | `logging { output = "/path" }`                  |
+| `metrics { listen  path }`     | `admin { listen  metrics = "/path" }`       |
 
 ---
 
@@ -662,10 +907,10 @@ upstreams {
             }
         ]
 
-        health_check = {
-            path = "/healthz"
+        health_check {
+            path     = "/healthz"
             interval = 10s
-            timeout = 250ms
+            timeout  = 250ms
         }
     }
 }

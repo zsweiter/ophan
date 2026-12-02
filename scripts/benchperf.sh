@@ -162,7 +162,7 @@ master "bench" {
     user = "$CURRENT_USER"
     workers = $NPROC
     pid = "$ROOT/run/ophan.pid"
-    error_log = "$ROOT/run/ophan-error.log"
+    logging { output = "$ROOT/run/ophan-error.log" }
     includes = "gateways/*.conf"
 }
 EOF

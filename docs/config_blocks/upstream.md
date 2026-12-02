@@ -40,11 +40,14 @@ upstreams {
             unhealthy_threshold = 3
         }
 
-        # Planned
         circuit_breaker {
             consecutive_failures = 5
+            failure_statuses = [502, 503, 504]
             ejection_time = "30s"
+            max_ejection_time = "5m"
             max_ejection_percent = 50
+            # Optional
+            max_requests = 1000
         }
 
         # Planned (for active discovery)
@@ -76,6 +79,7 @@ enums:
 balance_strategy:
 
 - round_robin (default)
+- weighted_round_robin
 - ip_hash
 - least_connections
 

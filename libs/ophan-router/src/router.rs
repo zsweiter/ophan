@@ -79,6 +79,13 @@ impl<T> Router<T> {
         }
 
         for host in hosts {
+            if host == crate::ANY_HOST {
+                if !vhost_ids.contains(&self.default_id) {
+                    vhost_ids.push(self.default_id);
+                }
+                continue;
+            }
+
             let id = match self.hosts_table.route(host) {
                 Some(id) if self.routes_bucket[id as usize].name.eq_ignore_ascii_case(host) => id,
                 _ => self.add_vhost_inner(host),
@@ -115,14 +122,19 @@ impl<T> Router<T> {
         // `/x/*` also answers `/x` (and `/x/`, which is matched as `/x`) for the methods `/x`
         // does not route itself.
         if let Some(base) = path.strip_suffix("/*") {
-            Self::insert_entry(&mut vhost.tree, normalized, entry.clone(), path)?;
+            Self::insert_entry(&mut vhost.catch_all, normalized, entry.clone(), path)?;
 
             let base = normalize_pattern(if base.is_empty() { "/" } else { base });
             let implicit = RouteEntry { implicit: true, ..entry };
             return Self::insert_entry(&mut vhost.tree, base, implicit, path).or(Ok(()));
         }
 
-        Self::insert_entry(&mut vhost.tree, normalized, entry, path)
+        let tree = if normalized.contains("{*") {
+            &mut vhost.catch_all
+        } else {
+            &mut vhost.tree
+        };
+        Self::insert_entry(tree, normalized, entry, path)
     }
 
     /// Adds `entry` to the slot of `pattern`, creating it when the pattern is new. Routes
@@ -150,16 +162,46 @@ impl<T> Router<T> {
     ) -> Result<Match<'_, 'p, &T>, MatchError> {
         let vhost_id = self.resolve_vhost(host);
         let bucket = &self.routes_bucket[vhost_id as usize];
+        let path = normalize_trailing_slash(path);
 
-        let normalized_path = normalize_trailing_slash(path);
-        let (slot, params) = bucket.tree.at(normalized_path.as_bytes())?;
-        let slot = unsafe { &*slot.get() };
+        let mut result = Err(MatchError::NotFound);
+        for tree in [&bucket.tree, &bucket.catch_all] {
+            let Ok((slot, params)) = tree.at(path.as_bytes()) else {
+                continue;
+            };
+            let slot = unsafe { &*slot.get() };
 
-        let Some(entry) = slot.find(method) else {
-            return Err(MatchError::MethodNotAllowed);
-        };
+            match slot.find(method) {
+                Some(entry) => return Ok(Match { value: &entry.value, params }),
+                None => result = Err(MatchError::MethodNotAllowed),
+            }
+        }
 
-        Ok(Match { value: &entry.value, params })
+        result
+    }
+
+    /// Methods accepted at `path`, as an `Allow` header value, when the path is routed.
+    /// Only called to answer `405 Method Not Allowed`.
+    pub fn allowed_methods(&self, host: Option<&str>, path: &str) -> Option<String> {
+        let vhost_id = self.resolve_vhost(host);
+        let bucket = &self.routes_bucket[vhost_id as usize];
+        let path = normalize_trailing_slash(path);
+
+        let mut found = false;
+        let mut methods: Vec<String> = Vec::new();
+        for tree in [&bucket.tree, &bucket.catch_all] {
+            let Ok((slot, _)) = tree.at(path.as_bytes()) else {
+                continue;
+            };
+            found = true;
+            for method in unsafe { &*slot.get() }.allow().split(", ") {
+                if !methods.iter().any(|m| m == method) {
+                    methods.push(method.to_string());
+                }
+            }
+        }
+
+        found.then(|| methods.join(", "))
     }
 
     /// Mutable variant of `find_route`.
@@ -172,28 +214,39 @@ impl<T> Router<T> {
     ) -> Result<Match<'_, 'path, &mut T>, MatchError> {
         let vhost_id = self.resolve_vhost(host);
         let bucket = &self.routes_bucket[vhost_id as usize];
+        let path = normalize_trailing_slash(path);
 
-        let normalized_path = normalize_trailing_slash(path);
-        let (slot, params) = bucket.tree.at(normalized_path.as_bytes())?;
-        let slot = unsafe { &mut *slot.get() };
+        let mut result = Err(MatchError::NotFound);
+        for tree in [&bucket.tree, &bucket.catch_all] {
+            let Ok((slot, params)) = tree.at(path.as_bytes()) else {
+                continue;
+            };
+            let slot = unsafe { &mut *slot.get() };
 
-        let Some(entry) = slot.find_mut(method) else {
-            return Err(MatchError::MethodNotAllowed);
-        };
+            match slot.find_mut(method) {
+                Some(entry) => return Ok(Match { value: &mut entry.value, params }),
+                None => result = Err(MatchError::MethodNotAllowed),
+            }
+        }
 
-        Ok(Match { value: &mut entry.value, params })
+        result
     }
 
     /// Remove a route from the default virtual host's tree.
     pub fn remove(&mut self, path: impl Into<String>) -> Option<T> {
-        let normalized = normalize_pattern(&path.into());
-        self.routes_bucket[self.default_id as usize].tree.remove(normalized).map(RouteSlot::into_first)
+        self.remove_from_vhost(self.default_id, path)
     }
 
     /// Remove a route from a specific virtual host's tree.
     pub fn remove_from_vhost(&mut self, vhost_id: u32, path: impl Into<String>) -> Option<T> {
         let normalized = normalize_pattern(&path.into());
-        self.routes_bucket[vhost_id as usize].tree.remove(normalized).map(RouteSlot::into_first)
+        let vhost = &mut self.routes_bucket[vhost_id as usize];
+        let tree = if normalized.contains("{*") {
+            &mut vhost.catch_all
+        } else {
+            &mut vhost.tree
+        };
+        tree.remove(normalized).map(RouteSlot::into_first)
     }
 
     fn add_vhost_inner(&mut self, host: &str) -> u32 {

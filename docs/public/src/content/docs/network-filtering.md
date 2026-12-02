@@ -276,7 +276,7 @@ hot reloads.
 | `X-Real-IP`         | The resolved client address                                                            |
 | `X-Forwarded-Proto` | `https` or `http` (kept from a trusted proxy)                                          |
 | `X-Forwarded-Host`  | The original `Host` (kept from a trusted proxy)                                        |
-| `X-Request-Id`      | The request id (see [Observability](/observability))                                   |
+| `X-Request-Id`      | The request id: kept from a trusted proxy, generated otherwise (see [Observability](/observability#request-ids)) |
 
 ### Deprecated `network_policy`
 

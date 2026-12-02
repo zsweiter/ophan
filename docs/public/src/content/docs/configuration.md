@@ -106,27 +106,70 @@ Three supported formats:
 
 ```hcl
 master "ophan-01" {
-    user      = "ophan"
-    workers   = "auto"          # or a number
-    pid       = "/var/run/ophan/ophan.pid"
-    error_log = "/var/log/ophan/error.log"
-    includes  = "/etc/ophan/gateways/*.conf"
+    workers  = "auto"          # or a number
+    includes = "/etc/ophan/gateways/*.conf"
+    user     = "ophan"         # optional
+    pid      = "/var/run/ophan/ophan.pid"   # optional, builds with the `upgrade` feature
+    max_open_files = 65536     # optional; by default raised to the hard limit
 
-    metrics {
-        listen = "127.0.0.1:9100"   # or "unix:/run/ophan/metrics.sock"
-        path   = "/metrics"
+    logging {
+        format = "json"        # or "text"
+        level  = "info"
+        output = "stderr"      # or "stdout", or a file path
+        access_log { output = "stdout" }
+    }
+
+    admin {
+        listen  = "0.0.0.0:9090"   # or "unix:/run/ophan/admin.sock"
+        metrics = "/metrics"
+        health  = "/health"
+    }
+
+    shutdown {
+        drain_delay = "5s"
+        timeout     = "10s"
+    }
+
+    reload {
+        watch = "10s"
+    }
+
+    tracing {
+        propagate = ["w3c", "b3"]
+        otlp {
+            endpoint = "http://otel-collector:4318"
+            sample   = 0.1
+        }
     }
 }
 ```
 
-| Property    | Type     | Description                                              |
-| ----------- | -------- | -------------------------------------------------------- |
-| `user`      | `String` | User of daemon mode; the systemd unit runs as `ophan`    |
-| `workers`   | `String` | `"auto"` or an explicit count                            |
-| `pid`       | `String` | PID file path                                            |
-| `error_log` | `String` | Error log path                                           |
-| `includes`  | `String` | Additional config files end in \*.conf                   |
-| `metrics`   | `Block`  | Prometheus endpoint, see [Observability](/observability) |
+| Property   | Type     | Description                                                                                                                                        |
+| ---------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workers`  | `String` | `"auto"` (one per CPU, the default) or an explicit count                                                                                           |
+| `includes` | `String` | Glob of additional gateway files ending in \*.conf                                                                                                 |
+| `user`     | `String` | Optional. User for pingora daemon mode; ignored otherwise                                                                                          |
+| `pid`      | `String` | Optional. PID file path, used only by builds with the `upgrade` feature (default `/var/run/ophan/ophan.pid`); other builds warn that it is ignored |
+| `max_open_files` | `Integer` | Optional. Soft limit of open files set at startup. Without it, the inherited soft limit is raised to the hard limit; above the hard limit it needs root. A limit under 4096 is reported at startup |
+| `logging`  | `Block`  | Log format, level, output and access log, see [Observability](/observability#logging)                                                              |
+
+Every connection takes a file descriptor, and a proxied request a second one towards its
+upstream. When the limit is reached new connections are refused, so ophan raises the soft
+limit it inherits (usually 1024 in a terminal) as far as the hard limit allows, and warns
+when it stays under 4096. The [systemd unit](/deployment#linux-service-systemd) sets
+`LimitNOFILE=65535`; Docker sets it with `--ulimit nofile=`.
+| `admin`    | `Block`  | Admin listener with Prometheus metrics and health probes, see [Observability](/observability#admin-listener)                                       |
+| `shutdown` | `Block`  | Drain delay and in-flight timeout on `SIGTERM`, see [Deployment](/deployment#graceful-shutdown)                                                    |
+| `reload`   | `Block`  | Reload the configuration when its files change, see [Deployment](/deployment#watching-the-configuration-files)                                     |
+| `tracing`  | `Block`  | Trace propagation and OTLP export, see [Observability](/observability#tracing)                                                                     |
+
+Every block is optional. Without `logging`, ophan writes human-readable logs at level `warn` to
+stderr and has no access log; without `admin` there are no metrics nor probes; without
+`tracing`, trace headers pass through untouched.
+
+> **Removed in 0.2:** `error_log = "..."` is replaced by `logging { output = "..." }`, and the
+> `metrics { listen path }` block by `admin { listen  metrics }`. Both are now parse errors.
+> See [Upgrading from 0.1 to 0.2](/migration-02).
 
 ---
 
@@ -159,32 +202,34 @@ listeners {
             allowed_ips    = ["173.245.48.0/20"]
             real_ip_header = "CF-Connecting-IP"
             on_untrusted   = "degrade"           # degrade | reject
-            require_header { name = "X-Origin-Secret" value = "change-me" }   # optional
+            require_header { name = "X-Origin-Secret" value = env("ORIGIN_SECRET") }   # optional
         }
 
-        limits {      # planned
-            connections  = 100000
+        limits {
+            connections  = 100000   # planned
             request_size = "10mb"
+            header_size  = "64kb"
         }
 
-        timeouts {    # planned
+        timeouts {
             idle      = "60s"
             keepalive = "30s"
+            header    = "30s"
         }
     }
 }
 ```
 
-| Property         | Type            | Required | Description                                           |
-| ---------------- | --------------- | -------- | ----------------------------------------------------- |
-| `address`        | `Address`       | Yes      | Bind address or UNIX socket                           |
-| `protocols`      | `Array<String>` | Yes      | `http1`, `http2`, `grpc`, `websocket`, `https`, `wss` |
-| `tls`            | `Block`         | No       | TLS/mTLS (required on `:443`)                         |
-| `firewall`        | `Block`         | No       | Connection access control (`allow`, `deny`, `iface`)   |
-| `trusted_proxies` | `Block`         | No       | Original client address behind edge proxies            |
-| `permissions`     | `String`        | No       | Octal file mode of a UNIX socket (e.g. `"0660"`)       |
-| `limits`         | `Block`         | No       | Connection / size limits (planned)                    |
-| `timeouts`       | `Block`         | No       | Idle / keepalive (planned)                            |
+| Property          | Type            | Required | Description                                           |
+| ----------------- | --------------- | -------- | ----------------------------------------------------- |
+| `address`         | `Address`       | Yes      | Bind address or UNIX socket                           |
+| `protocols`       | `Array<String>` | Yes      | `http1`, `http2`, `grpc`, `websocket`, `https`, `wss` |
+| `tls`             | `Block`         | No       | TLS/mTLS (required on `:443`)                         |
+| `firewall`        | `Block`         | No       | Connection access control (`allow`, `deny`, `iface`)  |
+| `trusted_proxies` | `Block`         | No       | Original client address behind edge proxies           |
+| `permissions`     | `String`        | No       | Octal file mode of a UNIX socket (e.g. `"0660"`)      |
+| `limits`          | `Block`         | No       | `request_size`, `header_size` (`connections` planned) |
+| `timeouts`        | `Block`         | No       | `idle`, `keepalive`, `header`                         |
 
 ---
 
@@ -202,19 +247,28 @@ upstreams {
         ]
 
         tls { ... }             # TLS / mTLS towards the servers
-        health_check { ... }    # planned
-        circuit_breaker { ... } # planned
-        discovery { ... }       # planned
+        health_check { ... }    # active health checks
+        circuit_breaker { ... } # ejection of failing servers
         registry { ... }        # planned
+    }
+
+    upstream "users" {
+        discovery {             # instead of static_servers
+            driver           = "dns"
+            dns              = "users.default.svc.cluster.local:8080"
+            refresh_interval = "10s"
+        }
     }
 }
 ```
 
-| Property           | Type     | Required | Description                                   |
-| ------------------ | -------- | -------- | --------------------------------------------- |
-| `balance_strategy` | `String` | No       | `round_robin`, `ip_hash`, `least_connections` |
-| `static_servers`   | `Array`  | Yes      | Plain addresses and/or weighted objects       |
-| `tls`              | `Block`  | No       | TLS / mTLS towards the servers (`sni`, `ca`, `cert`, `key`, `versions`, `verify`) |
+| Property           | Type     | Required | Description                                                                                              |
+| ------------------ | -------- | -------- | -------------------------------------------------------------------------------------------------------- |
+| `balance_strategy` | `String` | No       | `round_robin`, `weighted_round_robin`, `ip_hash`, `least_connections`                                    |
+| `static_servers`   | `Array`  | One of   | Plain addresses and/or weighted objects                                                                  |
+| `discovery`        | `Block`  | One of   | DNS service discovery (`driver`, `dns`, `refresh_interval`), see [Service Discovery](/service-discovery) |
+| `tls`              | `Block`  | No       | TLS / mTLS towards the servers (`sni`, `ca`, `cert`, `key`, `versions`, `verify`)                        |
+| `circuit_breaker`  | `Block`  | No       | Ejects servers that fail in a row, see [Circuit Breaking](/health-checks#circuit-breaking)               |
 
 `static_servers` item variants:
 
@@ -223,7 +277,9 @@ upstreams {
 | Plain address   | `"api-1:8080"`                            |
 | Weighted object | `{ address = "api-2:8080", weight = 50 }` |
 
-See [Load Balancing](/load-balancing) for `tls`, `health_check`, `circuit_breaker`, `discovery`, and `registry` details.
+An upstream needs exactly one of `static_servers` or `discovery`; declaring both is an error.
+
+See [Load Balancing](/load-balancing) for `tls`, `health_check`, `circuit_breaker` and `registry` details, and [Service Discovery](/service-discovery) for `discovery`.
 
 ---
 
@@ -259,23 +315,26 @@ routes {
         }
 
         rewrite {
-            strip_prefix "/api"
-            replace "/v1/*" -> "/v2/$1"
+            strip_prefix = "/api"
+            replace { "/v1/*" = "/v2/$1" }
         }
 
-        inbound_headers {
-            set   = { "X-Client-Layer" = "edge" }
-            remove = ["X-Bad-Header"]
-            to_upstream {
-                set    = { "X-Forwarded-By" = "Ophan-Edge" }
-                remove = ["Authorization"]
+        headers {
+            request_ingress {
+                remove = ["X-Bad-Header"]
+                set    = { "X-Client-Layer" = "edge" }
             }
-        }
-
-        outbound_headers {
-            from_upstream { remove = ["X-Internal-Cluster-ID"] }
-            set    = { "Cache-Control" = "no-store" }
-            remove = ["Server", "X-Powered-By"]
+            request_upstream {
+                remove = ["Authorization"]
+                set    = { "X-Forwarded-By" = "Ophan-Edge" }
+                append = { "Via" = "1.1 ophan" }
+            }
+            response_origin { remove = ["X-Internal-Cluster-ID"] }
+            response_egress {
+                remove = ["Server", "X-Powered-By"]
+                set    = { "Cache-Control" = "no-store" }
+                append = { "Vary" = "Origin" }
+            }
         }
     }
 }
@@ -283,7 +342,7 @@ routes {
 
 | Property           | Type            | Required | Description                             |
 | ------------------ | --------------- | -------- | --------------------------------------- |
-| `hosts`            | `Array<String>` | No       | Host header filter                      |
+| `hosts`            | `Array<String>` | No       | Hosts served; `["*"]` for any, local names only when unset (see [Routing](/routing#hosts)) |
 | `methods`          | `Array<String>` | No       | Allowed HTTP methods                    |
 | `backend`          | `BackendTarget` | Yes      | `upstream("name")` or `static("/path")` |
 | `static_config`    | `Block`         | No       | Static serving options                  |
@@ -291,8 +350,7 @@ routes {
 | `streaming`        | `Block`         | No       | Buffering / chunked                     |
 | `policies`         | `Block`         | No       | Policy references                       |
 | `rewrite`          | `Block`         | No       | URL rewriting                           |
-| `inbound_headers`  | `Block`         | No       | Request header transforms               |
-| `outbound_headers` | `Block`         | No       | Response header transforms              |
+| `headers`          | `Block`         | No       | Header `remove`/`set`/`append` per stage: `request_ingress`, `request_upstream`, `response_origin`, `response_egress` (see [Rewriting](/rewriting#headers)) |
 
 ### Backend Targets
 
@@ -341,14 +399,12 @@ policies {
 
 ```hcl
 policy auth "default" {
-    issuer    = "https://auth.example.com"
-    audience  = "api"
-    client_id = "edge"
+    issuer   = "https://auth.example.com"
+    audience = "api"
 
     mode "jwks" {
-        uri        = "https://auth.example.com/.well-known/jwks.json"
-        ttl        = "1h"
-        algorithms = ["RS256", "ES256"]
+        algorithms = ["RS256", "ES256"]   # required
+        ttl        = "1h"                 # uri defaults to <issuer>/.well-known/jwks.json
     }
 
     dpop_proof = "required"
@@ -363,7 +419,7 @@ policy auth "default" {
 }
 ```
 
-See [Authentication](/authentication) for the full reference including `oidc` and `static` (HMAC) modes and `refresh`.
+Validating tokens needs only `issuer` and `audience`: without a `mode` block, keys come from OIDC discovery. `client_id` and `client_secret` are for the `refresh` flow. See [Authentication](/authentication#verification-modes) for what each mode requires, the `oidc` and `static` (HMAC) modes, `refresh`, and secrets read with `env("NAME")` or `file("path")` (see [Secret values](/authentication#secret-values)).
 
 ### policy waf
 
@@ -422,11 +478,22 @@ policy helmet "web-strict" {
 name = "edge-gateway-prod"
 
 master "ophan-01" {
-    user      = "ophan"
-    workers   = "auto"
-    pid       = "/var/run/ophan/ophan.pid"
-    error_log = "/var/log/ophan/error.log"
-    includes  = "/etc/ophan/gateways/*.conf"
+    workers  = "auto"
+    includes = "/etc/ophan/gateways/*.conf"
+
+    logging {
+        format = "json"
+        access_log { output = "stdout" }
+    }
+
+    admin {
+        listen = "0.0.0.0:9090"
+    }
+
+    shutdown {
+        drain_delay = "5s"
+        timeout     = "10s"
+    }
 }
 
 listeners {

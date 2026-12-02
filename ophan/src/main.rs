@@ -75,7 +75,7 @@ fn main_entry() -> Result<(), ExitCode> {
             }
         },
 
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "upgrade"))]
         Some(Command::Signal(signal)) => {
             use nix::sys::signal::kill;
             use nix::unistd::Pid;
@@ -99,7 +99,7 @@ fn main_entry() -> Result<(), ExitCode> {
             Ok(())
         },
 
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "upgrade"))]
         Some(Command::Upgrade(ref target)) => {
             use ophan::sys::release::{Release, ReleaseTarget};
 
@@ -137,7 +137,7 @@ fn main_entry() -> Result<(), ExitCode> {
             Ok(())
         },
 
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "upgrade"))]
         Some(Command::Doctor) => {
             use nix::sys::signal::kill;
             use nix::unistd::Pid;
@@ -163,8 +163,10 @@ fn main_entry() -> Result<(), ExitCode> {
                 },
             };
 
-            if let Ok(config) = config::load_config() {
-                let log_path = std::path::Path::new(&config.master.error_log);
+            if let Ok(config) = config::load_config()
+                && let ophan::config::LogOutput::File(ref log_file) = config.master.log.output
+            {
+                let log_path = std::path::Path::new(log_file);
                 if let Some(parent) = log_path.parent() {
                     if parent.exists() {
                         println!("Error log:     ✔ {} writable", parent.display());

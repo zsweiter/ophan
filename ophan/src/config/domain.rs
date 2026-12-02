@@ -20,7 +20,8 @@ use crate::middlewares::auth::AuthConfig;
 use crate::middlewares::cors::CorsConfig;
 use crate::middlewares::helmet::HelmetConfig;
 use crate::middlewares::limiter::LimiterConfig;
-use crate::middlewares::rewrites::TrailingSlashAction;
+use crate::middlewares::rewrites::UriRewrite;
+use crate::routing::params::{ParamSpans, ParamTemplate};
 
 /// Top-level configuration for an Ophan gateway instance.
 #[derive(Debug, Clone)]
@@ -35,23 +36,174 @@ pub struct OphanConfig {
     pub gateway_trackers: AHashMap<ImmerStr, ConfigFileTracker>,
 }
 
-/// Master process configuration (process name, user, workers, logging).
+/// Master process configuration (process name, workers, logging, admin endpoint, lifecycle).
 #[derive(Debug, Clone)]
 pub struct MasterConfig {
     pub name: ImmerStr,
-    pub user: String,
+    pub user: Option<String>,
     pub workers: usize,
-    pub pid: String,
-    pub error_log: String,
+    pub pid: Option<String>,
+    /// Soft limit of open files to set at startup; `None` raises it to the hard limit.
+    pub max_open_files: Option<u64>,
     pub includes: Box<[String]>,
-    pub metrics: Option<MetricsConfig>,
+    pub log: LogConfig,
+    pub admin: Option<AdminConfig>,
+    pub shutdown: ShutdownConfig,
+    pub reload: ReloadConfig,
+    pub tracing: TracingConfig,
 }
 
-/// Prometheus metrics endpoint exposed by the master process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl FromStr for LogFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("invalid log format '{s}', expected 'text' or 'json'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    #[default]
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+impl FromStr for LogLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "error" => Ok(Self::Error),
+            "warn" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
+            "debug" => Ok(Self::Debug),
+            "trace" => Ok(Self::Trace),
+            _ => Err(format!("invalid log level '{s}', expected error, warn, info, debug or trace")),
+        }
+    }
+}
+
+/// Where log lines are written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LogOutput {
+    #[default]
+    Stderr,
+    Stdout,
+    File(String),
+}
+
+impl From<&str> for LogOutput {
+    fn from(value: &str) -> Self {
+        match value {
+            "stderr" => Self::Stderr,
+            "stdout" => Self::Stdout,
+            path => Self::File(path.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogConfig {
+    pub format: LogFormat,
+    pub level: LogLevel,
+    pub output: LogOutput,
+    /// `None` when the access log is disabled.
+    pub access_log: Option<LogOutput>,
+}
+
+/// Admin listener serving metrics and health probes, apart from the gateway traffic.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetricsConfig {
+pub struct AdminConfig {
     pub listen: ListenerAddress,
-    pub path: String,
+    /// Path of the Prometheus metrics, `None` when disabled.
+    pub metrics: Option<String>,
+    /// Prefix of the `live`, `ready` and `startup` probes, `None` when disabled.
+    pub health: Option<String>,
+}
+
+impl AdminConfig {
+    pub const DEFAULT_METRICS_PATH: &str = "/metrics";
+    pub const DEFAULT_HEALTH_PATH: &str = "/";
+    pub const PROBES: [&str; 3] = ["/livez", "/readyz", "/startupz"];
+
+    /// Path of `probe` (one of [`Self::PROBES`]) under the `health` prefix.
+    pub fn probe_path(health: &str, probe: &str) -> String {
+        format!("{}{probe}", health.trim_end_matches('/'))
+    }
+}
+
+/// Termination sequence after `SIGTERM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownConfig {
+    /// Time the process keeps accepting connections, already reporting not ready, so the
+    /// orchestrator stops routing to it before the listeners close.
+    pub drain_delay: Duration,
+    /// Time in-flight requests get to finish once the listeners are closed.
+    pub timeout: Duration,
+}
+
+impl Default for ShutdownConfig {
+    fn default() -> Self {
+        Self { drain_delay: Duration::ZERO, timeout: Duration::from_secs(3) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReloadConfig {
+    /// Interval at which the configuration files are checked for changes, `None` to only
+    /// reload on `SIGHUP`.
+    pub watch: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TracePropagation {
+    pub w3c: bool,
+    pub b3: bool,
+}
+
+impl TracePropagation {
+    pub fn is_enabled(self) -> bool {
+        self.w3c || self.b3
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtlpConfig {
+    pub endpoint: String,
+    /// Fraction of the traces started by ophan that are exported, from 0 to 1.
+    pub sample: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TracingConfig {
+    pub propagation: TracePropagation,
+    pub otlp: Option<OtlpConfig>,
 }
 
 /// Configuration for a single gateway instance with its listeners, upstreams, routes and trusted proxies.
@@ -507,9 +659,11 @@ impl ListenerConfig {
 pub struct ConnectionConfig {
     pub max_connections: Option<u32>,
     pub max_request_size: Option<ByteSize>,
+    pub max_header_size: Option<ByteSize>,
 
     pub idle_timeout: Option<Duration>,
     pub keepalive_timeout: Option<Duration>,
+    pub header_timeout: Option<Duration>,
 }
 
 // ============================================================================
@@ -642,41 +796,76 @@ pub struct HealthCheckConfig {
     pub healthy_threshold: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Passive ejection of failing servers of an upstream, and a limit of requests in flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CircuitBreakerConfig {
+    /// Failures in a row that eject a server.
     pub consecutive_failures: u32,
+    /// Upstream statuses counted as failures, besides connection errors and timeouts.
+    pub failure_statuses: Box<[u16]>,
+    /// First ejection; it doubles on each ejection up to `max_ejection_time`.
     pub ejection_time: Duration,
+    pub max_ejection_time: Duration,
+    /// Most servers of the upstream that may be ejected at once, in percent.
     pub max_ejection_percent: u32,
+    /// Requests in flight per server; a server at the limit is not selected.
+    pub max_requests: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            consecutive_failures: 5,
+            failure_statuses: Box::new([502, 503, 504]),
+            ejection_time: Duration::from_secs(30),
+            max_ejection_time: Duration::from_secs(300),
+            max_ejection_percent: 50,
+            max_requests: None,
+        }
+    }
+}
+
+impl CircuitBreakerConfig {
+    pub fn is_failure_status(&self, status: u16) -> bool {
+        self.failure_statuses.contains(&status)
+    }
+}
+
+/// Source that keeps the server list of an upstream up to date. Only `Dns` is implemented;
+/// the compiler rejects the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryDriver {
+    /// Every A and AAAA record of `host`, each served on `port`.
     Dns {
+        host: String,
+        port: u16,
         nameserver: Option<String>,
-        refresh_interval: Duration,
     },
     Consul {
         endpoint: String,
         datacenter: Option<String>,
-        refresh_interval: Duration,
     },
     Etcd {
         endpoints: Box<[String]>,
-        refresh_interval: Duration,
     },
     Custom(ImmerStr),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryConfig {
     pub driver: DiscoveryDriver,
+    pub refresh_interval: Duration,
     pub security: Option<RegistrySecurityConfig>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrySecurityConfig {
     Mtls { cert: Box<[u8]>, key: Box<[u8]>, client_ca: Box<[u8]> },
     ApiKey { key: String, algo: String },
+}
+
+impl DiscoveryConfig {
+    pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 }
 
 // ============================================================================
@@ -696,6 +885,17 @@ pub enum StaticUpstream {
 pub enum BackendTarget {
     Static(Arc<StaticUpstream>),
     Upstream(Arc<UpstreamConfig>),
+}
+
+impl BackendTarget {
+    /// The upstream the route proxies to; `None` for static files.
+    #[inline]
+    pub fn upstream(&self) -> Option<&UpstreamConfig> {
+        match self {
+            Self::Upstream(upstream) => Some(upstream),
+            Self::Static(_) => None,
+        }
+    }
 }
 
 // ============================================================================
@@ -718,18 +918,10 @@ pub struct RoutesConfig {
     /// `None` uses the default helmet configuration.
     pub helmet: Option<HelmetConfig>,
 
-    pub rewrite: Option<RouteRewrites>,
+    pub rewrite: Option<UriRewrite>,
     pub headers: Option<HeaderMutations>,
     pub timeouts: Option<RouteTimeouts>,
     pub streaming: Option<RouteStreaming>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RouteRewrites {
-    pub strip_prefix: Option<String>,
-    pub strip_suffix: Option<String>,
-    pub replaces: Vec<(String, String)>,
-    pub trailing_slash: Option<TrailingSlashAction>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -747,91 +939,188 @@ pub struct RouteStreaming {
     pub chunked: bool,
 }
 
+/// Route header rules, one set per stage of the exchange.
 #[derive(Debug, Clone, Default)]
 pub struct HeaderMutations {
-    pub inbound: InboundHeaderMutations,
-    pub outbound: OutboundHeaderMutations,
+    /// `request_ingress`: the request as received, before the policies.
+    pub request_ingress: HeaderOps,
+    /// `request_upstream`: the request sent to the upstream.
+    pub request_upstream: HeaderOps,
+    /// `request_upstream` values with `{name}` references to the route parameters.
+    pub request_upstream_templates: HeaderTemplates,
+    /// `response_origin`: the upstream response, before the gateway adds its headers.
+    pub response_origin: HeaderOps,
+    /// `response_egress`: every response sent to the client, the gateway's own included.
+    pub response_egress: HeaderOps,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HeaderTemplates {
+    pub set: Box<[(HeaderName, ParamTemplate)]>,
+    pub append: Box<[(HeaderName, ParamTemplate)]>,
+}
+
+impl HeaderTemplates {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.append.is_empty()
+    }
 }
 
 impl HeaderMutations {
-    /// `inbound_headers.set/remove`: applied to the request as received, before the policies.
-    pub fn apply_to_client_request(&self, request: &mut pingora::http::RequestHeader) {
-        for name in self.inbound.client_remove.iter() {
-            request.remove_header(name);
-        }
-        for (name, value) in self.inbound.client_set.iter() {
-            let _ = request.insert_header(name.clone(), value.clone());
-        }
+    pub fn apply_request_ingress(&self, request: &mut pingora::http::RequestHeader) {
+        let _ = self.request_ingress.apply(request);
     }
 
-    /// `inbound_headers.to_upstream`: applied to the request sent to the upstream.
-    pub fn apply_to_upstream_request(&self, request: &mut pingora::http::RequestHeader) -> pingora::Result<()> {
-        for name in self.inbound.to_upstream_remove.iter() {
+    /// `path` is the client request path and `params` the route parameters matched in it.
+    pub fn apply_request_upstream(
+        &self,
+        request: &mut pingora::http::RequestHeader,
+        path: &str,
+        params: &ParamSpans,
+    ) -> pingora::Result<()> {
+        let ops = &self.request_upstream;
+        let templates = &self.request_upstream_templates;
+        let rendered = |template: &ParamTemplate| HeaderValue::from_str(&template.render(path, params)).ok();
+
+        for name in ops.remove.iter() {
             request.remove_header(name);
         }
-        for (name, value) in self.inbound.to_upstream_set.iter() {
+        for (name, value) in ops.set.iter() {
             request.insert_header(name.clone(), value.clone())?;
         }
+        for (name, template) in templates.set.iter() {
+            if let Some(value) = rendered(template) {
+                request.insert_header(name.clone(), value)?;
+            }
+        }
+        for (name, value) in ops.append.iter() {
+            request.append_header(name.clone(), value.clone())?;
+        }
+        for (name, template) in templates.append.iter() {
+            if let Some(value) = rendered(template) {
+                request.append_header(name.clone(), value)?;
+            }
+        }
         Ok(())
     }
 
-    /// `outbound_headers.from_upstream`: applied to the upstream response only.
-    pub fn apply_to_upstream_response(&self, response: &mut pingora::http::ResponseHeader) -> pingora::Result<()> {
-        for name in self.outbound.from_upstream_remove.iter() {
-            response.remove_header(name);
-        }
-        for (name, value) in self.outbound.from_upstream_set.iter() {
-            response.insert_header(name.clone(), value.clone())?;
-        }
-        Ok(())
+    pub fn uses_params(&self) -> bool {
+        !self.request_upstream_templates.is_empty()
     }
 
-    /// `outbound_headers.set/remove`: applied to every response sent to the client.
-    pub fn apply_to_client_response(&self, response: &mut pingora::http::ResponseHeader) {
-        for name in self.outbound.client_remove.iter() {
-            response.remove_header(name);
-        }
-        for (name, value) in self.outbound.client_set.iter() {
-            let _ = response.insert_header(name.clone(), value.clone());
-        }
+    pub fn apply_response_origin(&self, response: &mut pingora::http::ResponseHeader) -> pingora::Result<()> {
+        self.response_origin.apply(response)
+    }
+
+    pub fn apply_response_egress(&self, response: &mut pingora::http::ResponseHeader) {
+        let _ = self.response_egress.apply(response);
     }
 
     pub fn is_empty(&self) -> bool {
-        let i = &self.inbound;
-        let o = &self.outbound;
-
-        i.client_set.is_empty()
-            && i.client_remove.is_empty()
-            && i.to_upstream_set.is_empty()
-            && i.to_upstream_remove.is_empty()
-            && o.from_upstream_set.is_empty()
-            && o.from_upstream_remove.is_empty()
-            && o.client_set.is_empty()
-            && o.client_remove.is_empty()
+        self.request_ingress.is_empty()
+            && self.request_upstream.is_empty()
+            && self.request_upstream_templates.is_empty()
+            && self.response_origin.is_empty()
+            && self.response_egress.is_empty()
     }
 }
 
+/// Header changes applied in order: `remove`, then `set` (replaces every value of the
+/// header), then `append` (adds a value, keeping the ones already there).
 #[derive(Debug, Clone, Default)]
-pub struct InboundHeaderMutations {
-    pub client_set: AHashMap<HeaderName, HeaderValue>,
-    pub client_remove: Box<[HeaderName]>,
-
-    pub to_upstream_set: AHashMap<HeaderName, HeaderValue>,
-    pub to_upstream_remove: Box<[HeaderName]>,
+pub struct HeaderOps {
+    pub remove: Box<[HeaderName]>,
+    pub set: Box<[(HeaderName, HeaderValue)]>,
+    pub append: Box<[(HeaderName, HeaderValue)]>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct OutboundHeaderMutations {
-    pub from_upstream_set: AHashMap<HeaderName, HeaderValue>,
-    pub from_upstream_remove: Box<[HeaderName]>,
+impl HeaderOps {
+    pub fn is_empty(&self) -> bool {
+        self.remove.is_empty() && self.set.is_empty() && self.append.is_empty()
+    }
 
-    pub client_set: AHashMap<HeaderName, HeaderValue>,
-    pub client_remove: Box<[HeaderName]>,
+    fn apply(&self, target: &mut impl HeaderTarget) -> pingora::Result<()> {
+        for name in self.remove.iter() {
+            target.remove(name);
+        }
+        for (name, value) in self.set.iter() {
+            target.set(name, value)?;
+        }
+        for (name, value) in self.append.iter() {
+            target.append(name, value)?;
+        }
+        Ok(())
+    }
+}
+
+trait HeaderTarget {
+    fn remove(&mut self, name: &HeaderName);
+    fn set(&mut self, name: &HeaderName, value: &HeaderValue) -> pingora::Result<()>;
+    fn append(&mut self, name: &HeaderName, value: &HeaderValue) -> pingora::Result<()>;
+}
+
+impl HeaderTarget for pingora::http::RequestHeader {
+    fn remove(&mut self, name: &HeaderName) {
+        self.remove_header(name);
+    }
+
+    fn set(&mut self, name: &HeaderName, value: &HeaderValue) -> pingora::Result<()> {
+        self.insert_header(name.clone(), value.clone())
+    }
+
+    fn append(&mut self, name: &HeaderName, value: &HeaderValue) -> pingora::Result<()> {
+        self.append_header(name.clone(), value.clone()).map(|_| ())
+    }
+}
+
+impl HeaderTarget for pingora::http::ResponseHeader {
+    fn remove(&mut self, name: &HeaderName) {
+        self.remove_header(name);
+    }
+
+    fn set(&mut self, name: &HeaderName, value: &HeaderValue) -> pingora::Result<()> {
+        self.insert_header(name.clone(), value.clone())
+    }
+
+    fn append(&mut self, name: &HeaderName, value: &HeaderValue) -> pingora::Result<()> {
+        self.append_header(name.clone(), value.clone()).map(|_| ())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_ops_remove_then_set_then_append() {
+        let header = |name: &'static str, value: &'static str| (HeaderName::from_static(name), HeaderValue::from_static(value));
+        let mutations = HeaderMutations {
+            response_egress: HeaderOps {
+                remove: Box::new([HeaderName::from_static("server")]),
+                set: Box::new([header("cache-control", "no-store")]),
+                append: Box::new([header("vary", "Origin"), header("cache-control", "private")]),
+            },
+            ..Default::default()
+        };
+
+        let mut response = pingora::http::ResponseHeader::build(200, None).unwrap();
+        response.append_header("Server", "upstream").unwrap();
+        response.append_header("Cache-Control", "max-age=60").unwrap();
+        response.append_header("Cache-Control", "public").unwrap();
+        response.append_header("Vary", "Accept").unwrap();
+
+        mutations.apply_response_egress(&mut response);
+
+        let values =
+            |name: &str| response.headers.get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert!(values("server").is_empty());
+        assert_eq!(
+            values("cache-control"),
+            ["no-store", "private"],
+            "set replaces every value, append adds one"
+        );
+        assert_eq!(values("vary"), ["Accept", "Origin"], "append keeps the values already there");
+    }
 
     // ---------------------------------------------------------------------------
     // NetworkTransport

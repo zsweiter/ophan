@@ -1,20 +1,15 @@
 //! Prometheus metrics.
 //!
 //! Every metric is registered in the default registry and exposed through the
-//! endpoint configured by the `master { metrics { ... } }` block. Hot-path handles
+//! `metrics` path of the `master { admin { ... } }` block. Hot-path handles
 //! (per route and per backend) are resolved once when the configuration is built,
 //! so recording a sample is a plain atomic operation.
 
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
-use crate::config::{ListenerAddress, MetricsConfig};
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
-use http::{Method, Response, StatusCode, header};
-use pingora::apps::http_app::ServeHttp;
-use pingora::protocols::http::ServerSession;
-use pingora::services::listening::Service;
+use http::{Method, StatusCode};
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{Counter, Gauge, LabelPair, Metric, MetricFamily, MetricType};
 use std::sync::Arc;
@@ -61,6 +56,46 @@ pub static CONFIG_RELOADS: LazyLock<IntCounterVec> = LazyLock::new(|| {
         &["outcome"]
     )
     .expect("register ophan_config_reloads_total")
+});
+
+pub static CONFIG_LAST_RELOAD: LazyLock<prometheus::IntGauge> = LazyLock::new(|| {
+    prometheus::register_int_gauge!(Opts::new(
+        "ophan_config_last_reload_success_timestamp_seconds",
+        "Unix time of the last configuration reload that was applied"
+    ))
+    .expect("register ophan_config_last_reload_success_timestamp_seconds")
+});
+
+pub static ACCESS_LOG_DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    prometheus::register_int_counter!(Opts::new(
+        "ophan_access_log_dropped_batches_total",
+        "Access log batches dropped because the writer fell behind"
+    ))
+    .expect("register ophan_access_log_dropped_batches_total")
+});
+
+pub static TRACE_SPANS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        Opts::new("ophan_trace_spans_total", "Spans handed to the OTLP exporter by outcome"),
+        &["outcome"]
+    )
+    .expect("register ophan_trace_spans_total")
+});
+
+pub static DISCOVERY_REFRESHES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        Opts::new("ophan_discovery_refreshes_total", "Service discovery refreshes by outcome"),
+        &["gateway", "upstream", "outcome"]
+    )
+    .expect("register ophan_discovery_refreshes_total")
+});
+
+pub static DISCOVERY_ENDPOINTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        Opts::new("ophan_discovery_endpoints", "Discovered servers in service and draining"),
+        &["gateway", "upstream", "state"]
+    )
+    .expect("register ophan_discovery_endpoints")
 });
 
 pub static RATE_LIMIT_ENTRIES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
@@ -248,7 +283,7 @@ pub struct UpstreamCollector {
 impl UpstreamCollector {
     const LABELS: [&str; 3] = ["gateway", "upstream", "backend"];
 
-    const FAMILIES: [(&str, &str, MetricType); 4] = [
+    const FAMILIES: [(&str, &str, MetricType); 6] = [
         (
             "ophan_upstream_requests_total",
             "Requests sent to an upstream backend",
@@ -268,6 +303,16 @@ impl UpstreamCollector {
             "ophan_upstream_healthy",
             "1 when the backend is considered healthy, 0 otherwise",
             MetricType::GAUGE,
+        ),
+        (
+            "ophan_upstream_ejected",
+            "1 while the circuit breaker keeps the backend out of the balancing, 0 otherwise",
+            MetricType::GAUGE,
+        ),
+        (
+            "ophan_upstream_ejections_total",
+            "Times the circuit breaker ejected the backend",
+            MetricType::COUNTER,
         ),
     ];
 
@@ -322,7 +367,8 @@ impl Collector for UpstreamCollector {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let mut samples: [Vec<Metric>; 4] = Default::default();
+        let mut samples: [Vec<Metric>; Self::FAMILIES.len()] = Default::default();
+        let now = crate::clock::now_ms();
 
         for (gateway, context) in &self.gateways {
             let context = context.load();
@@ -336,6 +382,8 @@ impl Collector for UpstreamCollector {
                         backend.failed_requests() as f64,
                         backend.active_conns() as f64,
                         if backend.is_healthy() { 1.0 } else { 0.0 },
+                        if backend.circuit.is_ejected_at(now) { 1.0 } else { 0.0 },
+                        backend.circuit.ejections_total() as f64,
                     ];
 
                     for (i, (_, _, kind)) in Self::FAMILIES.iter().enumerate() {
@@ -360,68 +408,12 @@ impl Collector for UpstreamCollector {
     }
 }
 
-/// HTTP app that serves the default registry in the Prometheus text format.
-pub struct MetricsApp {
-    path: String,
-}
-
-impl MetricsApp {
-    pub fn new(path: String) -> Self {
-        Self { path }
-    }
-
-    /// Listening service for the `master { metrics { ... } }` block.
-    pub fn service(config: &MetricsConfig) -> Service<Self> {
-        let mut service = Service::new("metrics".to_string(), Self::new(config.path.clone()));
-        service.threads = Some(1);
-
-        match &config.listen {
-            ListenerAddress::Tcp(addr) => service.add_tcp(&addr.to_string()),
-            #[cfg(unix)]
-            ListenerAddress::Uds(path) => service.add_uds(path, None),
-        }
-
-        service
-    }
-}
-
-#[async_trait]
-impl ServeHttp for MetricsApp {
-    async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
-        let req = session.req_header();
-
-        if req.uri.path() != self.path {
-            return plain_response(StatusCode::NOT_FOUND, b"not found\n".to_vec());
-        }
-
-        if req.method != Method::GET && req.method != Method::HEAD {
-            return plain_response(StatusCode::METHOD_NOT_ALLOWED, b"method not allowed\n".to_vec());
-        }
-
-        let encoder = TextEncoder::new();
-        let mut body = Vec::with_capacity(16 * 1024);
-
-        if let Err(e) = encoder.encode(&prometheus::gather(), &mut body) {
-            tracing::error!("failed to encode metrics: {e}");
-            return plain_response(StatusCode::INTERNAL_SERVER_ERROR, b"failed to encode metrics\n".to_vec());
-        }
-
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, encoder.format_type())
-            .header(header::CONTENT_LENGTH, body.len())
-            .body(body)
-            .expect("valid metrics response")
-    }
-}
-
-fn plain_response(status: StatusCode, body: Vec<u8>) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CONTENT_LENGTH, body.len())
-        .body(body)
-        .expect("valid metrics response")
+/// The default registry in the Prometheus text format, with its content type.
+pub fn encode() -> Result<(Vec<u8>, String), prometheus::Error> {
+    let encoder = TextEncoder::new();
+    let mut body = Vec::with_capacity(16 * 1024);
+    encoder.encode(&prometheus::gather(), &mut body)?;
+    Ok((body, encoder.format_type().to_string()))
 }
 
 #[cfg(test)]

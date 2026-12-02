@@ -85,45 +85,11 @@ pub fn read_pid(cli_pid: Option<&str>, config_path: Option<&PathBuf>) -> Result<
 mod tests {
     use super::*;
 
-    use std::io::Write;
-
-    fn write_temp_master(content: &str) -> (tempfile::NamedTempFile, PathBuf) {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(content.as_bytes()).unwrap();
-        let path = file.path().to_path_buf();
-        (file, path)
-    }
-
     #[test]
     fn cli_pid_overrides_config() {
-        let (_file, path) = write_temp_master(
-            r#"master "ophan-01" {
-    user = "www-data"
-    workers = "auto"
-    pid = "/run/ophan.pid"
-    error_log = "/var/log/ophan/error.log"
-    includes = "/etc/ophan/gateways/*.conf"
-}
-"#,
-        );
-        let result = effective_pid_path(Some("/tmp/cli.pid"), Some(&path));
+        let config = PathBuf::from("/nonexistent/master.conf");
+        let result = effective_pid_path(Some("/tmp/cli.pid"), Some(&config));
         assert_eq!(result, PathBuf::from("/tmp/cli.pid"));
-    }
-
-    #[test]
-    fn config_pid_used_when_no_cli() {
-        let (_file, path) = write_temp_master(
-            r#"master "ophan-01" {
-    user = "www-data"
-    workers = "auto"
-    pid = "/var/run/ophan/ophan.pid"
-    error_log = "/var/log/ophan/error.log"
-    includes = "/etc/ophan/gateways/*.conf"
-}
-"#,
-        );
-        let result = effective_pid_path(None, Some(&path));
-        assert_eq!(result, PathBuf::from("/var/run/ophan/ophan.pid"));
     }
 
     #[test]

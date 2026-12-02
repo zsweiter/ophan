@@ -1,7 +1,8 @@
 use cli::{Parser, Subcommand};
 
+#[cfg(all(unix, feature = "upgrade"))]
 use crate::sys::Signal;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "upgrade"))]
 use crate::sys::release::ReleaseTarget;
 
 #[derive(Subcommand, Debug, PartialEq)]
@@ -12,18 +13,18 @@ pub enum Command {
     #[arg(short = "v", flag = "--version", help = "Print version and exit")]
     Version,
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "upgrade"))]
     #[arg(flag = "--doctor", help = "Run diagnostics and system health checks")]
     Doctor,
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "upgrade"))]
     #[arg(
         flag = "--upgrade",
         help = "Install a release ([latest] or X.Y.Z) and hand the running instance over to it"
     )]
     Upgrade(Option<ReleaseTarget>),
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "upgrade"))]
     #[arg(short = "s", flag = "--signal", help = "Send control signal to running instance")]
     Signal(Signal),
 
@@ -52,11 +53,11 @@ impl CliApp {
         if matches!(self.cmd, Some(Command::Test)) && self.config.is_none() {
             return Err("The '--test' flag requires a configuration file via '-c' or '--config'.".into());
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "upgrade"))]
         if self.all && !matches!(self.cmd, Some(Command::Signal(Signal::Reload))) {
             return Err("The '--all' flag only applies to '-s reload'.".into());
         }
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "upgrade")))]
         if self.all {
             return Err("The '--all' flag only applies to '-s reload'.".into());
         }
@@ -73,7 +74,7 @@ mod tests {
         CliApp::parse_from(&args).and_then(|app| app.validate().map(|()| app))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "upgrade"))]
     #[test]
     fn reload_all() {
         let app = parse(&["-s", "reload", "--all", "-c", "/etc/ophan/master.conf"]).unwrap();

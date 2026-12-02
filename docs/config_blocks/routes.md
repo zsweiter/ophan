@@ -12,8 +12,23 @@ routes {
         hosts = ["storage.domain.com"]
         backend = static("/var/www/public")
     }
+
+    # any host: load balancer health checks, Kubernetes services, direct IP access
+    path "/health" {
+        hosts = ["*"]
+        backend = upstream("api")
+    }
+
+    # no hosts: localhost, *.localhost, 127.0.0.1 and ::1 only
+    path "/debug/*" {
+        backend = upstream("api")
+    }
 }
 ```
+
+`hosts` takes names (`api.example.com`), wildcards (`*.example.com`), IP addresses (`10.0.0.7`,
+`::1`) or `"*"` for any host, without a port. Exact names win over wildcards, and wildcards over
+`"*"`. A route without `hosts` only answers the local machine.
 
 ```hcl
 routes {
@@ -66,35 +81,42 @@ routes {
         }
 
         rewrite {
-            strip_prefix "/api"
-            strip_suffix ".json"
-            
-            replace "/v1/*" -> "/v2/$1"
-            replace "/users/(.*)/posts" -> "/posts?user=$1"
-            
-            trailing_slash "ensure" # o "strip", "keep"
-        }
+            strip_prefix   = "/api"
+            strip_suffix   = ".json"
+            trailing_slash = "ensure" # or "strip", "keep"
 
-        inbound_headers {
-            set = { "X-Client-Layer" = "edge" }
-            remove = ["X-Bad-Header"]
-
-            to_upstream {
-                set = { "X-Forwarded-By" = "Ophan-Edge" }
-                remove = ["Authorization"] # p.ej. si el edge ya validó el token
+            replace {
+                "/v1/*"                  = "/v2/$1"
+                "^/users/(.*)/posts$"    = "/posts?user=$1"
             }
         }
 
-        outbound_headers {
-            from_upstream {
+        # remove, then set (replaces the header), then append (adds a value)
+        headers {
+            # the request as it reaches the gateway, before the policies
+            request_ingress {
+                remove = ["X-Bad-Header"]
+                set    = { "X-Client-Layer" = "edge" }
+            }
+
+            # right before the request is sent to the upstream
+            request_upstream {
+                remove = ["Authorization"] # e.g. the edge already validated the token
+                set    = { "X-Forwarded-By" = "Ophan-Edge" }
+                append = { "Via" = "1.1 ophan" }
+            }
+
+            # the upstream response, before the gateway adds its headers
+            response_origin {
                 remove = ["X-Internal-Cluster-ID"]
             }
 
-            set = { 
-                "Cache-Control" = "no-store",
-                "Cache-Control" = "no-store"
+            # every response sent to the client, applied last
+            response_egress {
+                remove = ["Server", "X-Powered-By"]
+                set    = { "Cache-Control" = "no-store" }
+                append = { "Vary" = "Origin" }
             }
-            remove = ["Server", "X-Powered-By"]
         }
     }
 
@@ -114,7 +136,7 @@ routes {
             }
 
             cors extends "cors-default" {
-                allow_origin      = ["https://app.example.com"]
+                allow_origins     = ["https://app.example.com"]
                 allow_methods     = ["GET", "POST", "OPTIONS"]
                 allow_headers     = ["*"]
                 allow_credentials = true
@@ -124,16 +146,16 @@ routes {
             limiter = "limiter-default"
         }
 
-        outbound_headers {
-            from_upstream {
+        headers {
+            response_origin {
                 remove = ["X-Internal-Cluster-ID"]
             }
 
-            set = { 
-                "Cache-Control" = "no-store",
-                "Cache-Control" = "no-store"
+            response_egress {
+                remove = ["Server", "X-Powered-By"]
+                set    = { "Cache-Control" = "no-store" }
+                append = { "Vary" = "Origin" }
             }
-            remove = ["Server", "X-Powered-By"]
         }
 
         match "GET /*" {

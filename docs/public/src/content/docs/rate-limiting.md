@@ -7,7 +7,7 @@ order: 402
 
 Ophan applies rate limits at the edge to protect upstream services and enforce quotas.
 
-> **⚠️ In development** — The limiter is being implemented. Distributed strategies are planned.
+> **Note:** Each replica keeps its own counters. Counters shared across replicas are planned for 0.3; see [Deployment](/deployment#multiple-replicas).
 
 ---
 
@@ -26,11 +26,13 @@ policy limiter "default" {
     rate       = "100/s"
     burst      = 50
     identifier = "ip"                    # or "header:{name}", "token:{dotted json path}"
-    strategy   = "sliding_window"        # or "fixed_window", "token_bucket"
+    strategy   = "sliding_window"        # or "token_bucket"
 
     exclude_paths = [
         "/health",
     ]
+
+    key_seed = env("LIMITER_KEY_SEED")   # optional; same value on every replica
 }
 ```
 
@@ -41,8 +43,18 @@ policy limiter "default" {
 | `rate`          | `String`  | Rate in format `<requests>/<unit>`                |
 | `burst`         | `Integer` | Allowance of burst requests over the rate         |
 | `identifier`    | `String`  | Key: `ip`, `header:{name}`, `token:{dotted path}` |
-| `strategy`      | `String`  | `sliding_window`, `fixed_window`, `token_bucket`  |
+| `strategy`      | `String`  | `sliding_window` (default) or `token_bucket`      |
 | `exclude_paths` | `Array`   | Glob paths skipped by the limiter                 |
+| `key_seed`      | Secret    | Secret the client keys are hashed with; accepts `env()` and `file()` |
+
+### `key_seed`
+
+Client identifiers (addresses, header values, token claims) are hashed into keys with a secret
+seed, so clients cannot craft identifiers that collide. Without `key_seed` each process draws
+its own seed at startup. With it, every replica with the same secret derives the same key for
+the same client, which counters shared between replicas need (see
+[Multiple Replicas](/deployment#multiple-replicas)). It belongs to the policy: a route that
+`extends` it keeps its seed and cannot set another.
 
 ## Rate Format
 

@@ -52,8 +52,16 @@ impl ShutdownSignalWatch for WindowsShutdownSignalWatch {
         let ctrl_break = windows::ctrl_break().expect("failed to install Ctrl+Break handler");
 
         tokio::select! {
-            _ = ctrl_c => ShutdownSignal::GracefulTerminate,
-            _ = ctrl_break => ShutdownSignal::GracefulTerminate,
+            _ = ctrl_c => {},
+            _ = ctrl_break => {},
         }
+
+        crate::lifecycle::start_draining();
+        let delay = self.state.config.load().master.shutdown.drain_delay;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+
+        ShutdownSignal::GracefulTerminate
     }
 }

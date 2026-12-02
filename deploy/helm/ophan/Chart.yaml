@@ -1,0 +1,13 @@
+apiVersion: v2
+name: ophan
+description: Ophan API gateway and reverse proxy
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+home: https://github.com/zsweiter/ophan
+sources:
+    - https://github.com/zsweiter/ophan
+keywords:
+    - api-gateway
+    - reverse-proxy
+    - load-balancer

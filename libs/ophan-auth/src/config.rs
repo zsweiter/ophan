@@ -144,6 +144,7 @@ impl AuthConfig {
                 client_id: "mock-client-id".to_string(),
                 client_secret: Some("mock-client-secret".to_string()),
                 token_endpoint: Some("https://example.com".to_string()),
+                discovery_url: None,
                 refresh_flow_enabled: true,
             }),
             auth_mode: AuthMode::Oidc { discovery_url: "https://example.com".to_string() },
@@ -369,6 +370,7 @@ pub struct OAuthClientConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
     pub token_endpoint: Option<String>,
+    pub discovery_url: Option<String>,
     pub refresh_flow_enabled: bool,
 }
 
@@ -381,6 +383,7 @@ impl OAuthClientConfig {
             client_id: client_id.into(),
             client_secret: None,
             token_endpoint: None,
+            discovery_url: None,
             refresh_flow_enabled: false,
         }
     }
@@ -394,6 +397,13 @@ impl OAuthClientConfig {
     /// Sets the remote token endpoint URL.
     pub fn with_token_endpoint<S: Into<String>>(mut self, endpoint: S) -> Self {
         self.token_endpoint = Some(endpoint.into());
+        self
+    }
+
+    /// Sets the OIDC discovery document the token endpoint is read from when
+    /// no token endpoint is set and the auth mode has no discovery of its own.
+    pub fn with_discovery_url<S: Into<String>>(mut self, url: S) -> Self {
+        self.discovery_url = Some(url.into());
         self
     }
 

@@ -8,7 +8,7 @@ use ophan_sec::l7::WafConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::balancer::{Backend, BackendAddr, LoadBalancer, Upstream};
+use crate::balancer::{Backend, BackendAddr, Discovery, LoadBalancer, Upstream};
 use crate::gateway::listener::ListenerTable;
 use crate::metrics::{CONFIG_RELOADS, RouteMetrics};
 
@@ -21,7 +21,7 @@ use crate::middlewares::auth::AuthConfig;
 use crate::middlewares::cors::CorsConfig;
 use crate::middlewares::helmet::HelmetConfig;
 use crate::middlewares::limiter::LimiterConfig;
-use crate::middlewares::rewrites::RewriteEngine;
+use crate::middlewares::rewrites::UriRewrite;
 use crate::sys::xdp::XdpFirewalls;
 
 /// Result of a config reload attempt.
@@ -35,10 +35,15 @@ pub enum ReloadOutcome {
 }
 
 pub struct HttpRoute {
+    /// Path pattern of the route, as configured.
+    pub path: Box<str>,
     pub backend: BackendTarget,
     pub methods: HttpMethodSet,
     pub protocols: RouteProtocols,
-    pub rewrite: Option<RewriteEngine>,
+    pub rewrite: Option<UriRewrite>,
+    /// Whether the rewrite or the upstream headers use the route parameters, so their values
+    /// are kept for the request.
+    pub uses_params: bool,
 
     pub auth_policy: Option<Arc<AuthConfig>>,
     pub waf_policy: Option<Arc<WafConfig>>,
@@ -76,19 +81,12 @@ impl AppContext {
             .collect();
 
         for route in &config.routes {
-            let rewrite_rules = route.rewrite.as_ref().map(|rules| {
-                RewriteEngine::new(
-                    rules.replaces.clone(),
-                    rules.strip_prefix.as_deref(),
-                    rules.strip_suffix.as_deref(),
-                    rules.trailing_slash.unwrap_or_default(),
-                )
-                .map_err(|e| format!("{:?}", e))
-            });
-
-            let rewrite_rules = rewrite_rules.transpose()?;
+            let rewrite_rules = route.rewrite.clone();
+            let uses_params = rewrite_rules.as_ref().is_some_and(UriRewrite::uses_params)
+                || route.headers.as_ref().is_some_and(HeaderMutations::uses_params);
 
             let compiled = Arc::new(HttpRoute {
+                path: route.path.as_str().into(),
                 backend: match &route.backend {
                     BackendTarget::Static(s) => BackendTarget::Static(Arc::clone(s)),
                     BackendTarget::Upstream(u) => BackendTarget::Upstream(Arc::clone(u)),
@@ -96,6 +94,7 @@ impl AppContext {
                 methods: route.methods.clone(),
                 protocols: route.protocols,
                 rewrite: rewrite_rules,
+                uses_params,
                 auth_policy: route.auth.clone(),
                 waf_policy: route.waf.clone(),
                 cors_policy: route.cors.clone(),
@@ -129,13 +128,9 @@ impl AppContext {
         })
     }
 
-    /// `(host, path)` pairs a route serves; routes without hosts serve the default host.
+    /// `(host, path)` pairs a route serves.
     fn route_keys(route: &Arc<RoutesConfig>) -> Vec<(String, String)> {
         let path = route.path.trim_end_matches('/').to_string();
-
-        if route.hosts.is_empty() {
-            return vec![(String::new(), path)];
-        }
 
         route.hosts.iter().map(|host| (host.to_ascii_lowercase(), path.clone())).collect()
     }
@@ -144,15 +139,41 @@ impl AppContext {
     /// unchanged backends are carried over so their health and in-flight counters survive.
     fn build_load_balancer(config: &GatewayConfig, previous: Option<&LoadBalancer>) -> LoadBalancer {
         let previous = previous.map(|lb| lb.upstreams());
+        let gateway = config.name.as_str();
 
         let upstreams = config
             .upstreams
             .iter()
             .map(|up| {
-                let old_backends = previous
-                    .as_ref()
-                    .and_then(|ups| ups.iter().find(|old| old.name == up.name))
-                    .map(|old| old.servers.load_full());
+                let old_upstream = previous.as_ref().and_then(|ups| ups.iter().find(|old| old.name == up.name));
+                let old_backends = old_upstream.map(|old| old.servers.load_full());
+
+                if let Some(config) = &up.discovery {
+                    let discovery = Arc::new(Discovery::new(
+                        config.clone(),
+                        Default::default(),
+                        up.tls.clone(),
+                        gateway,
+                        &up.name,
+                    ));
+
+                    let previous = old_upstream.and_then(|old| old.discovery.as_ref()).filter(|old| old.same_source(&discovery));
+                    if let Some(previous) = previous {
+                        discovery.carry_over(previous);
+                    }
+                    let carried = previous.and(old_backends);
+
+                    let backends = match carried {
+                        Some(backends) => backends.as_ref().clone(),
+                        None => discovery.initial_backends(&up.name),
+                    };
+
+                    let mut upstream = Upstream::new(up.id.0, up.name.clone(), backends, up.balance_strategy);
+                    upstream.update_health_config(up.health_check.clone());
+                    upstream.circuit = up.circuit_breaker.clone();
+                    upstream.discovery = Some(discovery);
+                    return upstream;
+                }
 
                 let backends = up
                     .servers
@@ -186,6 +207,7 @@ impl AppContext {
 
                 let mut upstream = Upstream::new(up.id.0, up.name.clone(), backends, up.balance_strategy);
                 upstream.update_health_config(up.health_check.clone());
+                upstream.circuit = up.circuit_breaker.clone();
                 upstream
             })
             .collect::<Vec<Upstream>>();
@@ -266,8 +288,12 @@ impl AppState {
             return ReloadOutcome::NeedsUpgrade("listeners or their TLS files changed");
         }
 
-        if current.master.metrics != new_config.master.metrics {
-            return ReloadOutcome::NeedsUpgrade("metrics changed");
+        if current.master.admin != new_config.master.admin {
+            return ReloadOutcome::NeedsUpgrade("the admin listener changed");
+        }
+
+        if current.master.log != new_config.master.log || current.master.tracing != new_config.master.tracing {
+            return ReloadOutcome::NeedsUpgrade("log or tracing settings changed");
         }
 
         // Build all new contexts first (all-or-nothing: if any fails, swap nothing)
@@ -298,6 +324,9 @@ impl AppState {
         }
 
         self.xdp.apply(&new_config);
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        crate::metrics::CONFIG_LAST_RELOAD.set(now.as_secs() as i64);
 
         ReloadOutcome::Swapped
     }

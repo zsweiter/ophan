@@ -1,3 +1,4 @@
+pub mod access;
 mod logger;
 
 pub use logger::Logger;

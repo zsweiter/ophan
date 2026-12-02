@@ -1,6 +1,6 @@
 [package]
 name = "ophan"
-version = "0.1.35"
+version = "0.2.0"
 edition = "2024"
 
 description = "High-performance reverse proxy, API gateway and load balancer"
@@ -31,7 +31,8 @@ conf-files = ["/etc/ophan/master.conf", "/etc/ophan/gateways/ophan.conf"]
 systemd-units = { unit-name = "ophan", unit-scripts = "../packaging/deb/", enable = true, start = false, restart-after-upgrade = false, stop-on-upgrade = false }
 
 [features]
-default = []
+default = ["upgrade"]
+upgrade = []
 xdp = ["ophan-sec/xdp"]
 
 [dependencies]
@@ -56,6 +57,7 @@ uuid = { workspace = true }
 pest = { workspace = true }
 pest_derive = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -66,7 +68,9 @@ hashbrown = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }
 ahash = { workspace = true }
+smallvec = "1"
 memchr = { workspace = true }
+itoa = { workspace = true }
 
 ## Used for loggs
 tracing = { workspace = true, features = [
@@ -75,7 +79,7 @@ tracing = { workspace = true, features = [
 ] }
 tracing-log = { workspace = true }
 tracing-appender = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["json"] }
 
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator = { workspace = true }

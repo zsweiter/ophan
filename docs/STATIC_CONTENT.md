@@ -40,7 +40,7 @@ Features:
 
 ---
 
-### CDN Integration (planed)
+### CDN Integration (planned)
 
 Ophan should support external CDN-backed asset delivery.
 
@@ -109,7 +109,7 @@ Cache-Control: public, max-age=31536000, immutable
 
 ---
 
-# Edge Caching (planed)
+# Edge Caching (planned)
 
 Ophan should support built-in edge caching capabilities.
 

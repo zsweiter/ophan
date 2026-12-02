@@ -17,6 +17,8 @@ pub enum Error {
     /// Too many token refreshes are in flight.
     RefreshBusy,
     ProviderStatus(String),
+    /// The provider refused the refresh token (`invalid_grant`): it expired or was revoked.
+    RefreshRejected,
     /// The OIDC discovery document is inconsistent with the configuration.
     InvalidDiscovery(String),
 
@@ -72,6 +74,7 @@ impl fmt::Display for Error {
             ),
             Self::RefreshFlowDisabled => write!(f, "Token refresh flow is disabled by configuration for this client"),
             Self::ProviderStatus(s) => write!(f, "The Identity Provider did not return a valid HTTP success status: {s}"),
+            Self::RefreshRejected => write!(f, "The Identity Provider rejected the refresh token (invalid_grant)"),
             Self::Dpop(e) => write!(f, "{e}"),
         }
     }
@@ -152,13 +155,14 @@ impl Error {
 
     pub fn status_code(&self) -> u16 {
         match self.resolve() {
-            Self::InvalidToken(_) | Self::MissingToken | Self::KeyNotFound(_) => 401,
+            Self::InvalidToken(_) | Self::MissingToken | Self::KeyNotFound(_) | Self::UnsupportedAlgorithm(_) => 401,
             Self::Dpop(DpopError::ReplayCacheFull) => 503,
             Self::Dpop(_) => 401,
             Self::ClientNotConfigured => 404,
             Self::RefreshFlowDisabled => 403,
+            Self::RefreshRejected => 401,
             Self::RefreshBusy => 503,
-            Self::ProviderStatus(_) | Self::InvalidDiscovery(_) => 502,
+            Self::Transport(_) | Self::ProviderStatus(_) | Self::InvalidDiscovery(_) => 502,
             _ => 500,
         }
     }
@@ -232,9 +236,21 @@ impl Error {
                 tracing::warn!("Key not found for kid '{}': {}", kid, self);
                 "signing key not found"
             },
+            Self::UnsupportedAlgorithm(_) => {
+                tracing::warn!("{}", self);
+                "token signed with an algorithm that is not accepted"
+            },
             Self::RefreshFlowDisabled => {
                 tracing::warn!("{}", self);
                 "token refresh is not allowed for this client"
+            },
+            Self::RefreshRejected => {
+                tracing::info!("{}", self);
+                "session expired"
+            },
+            Self::Transport(_) | Self::ProviderStatus(_) => {
+                tracing::warn!("{}", self);
+                "identity provider unavailable"
             },
 
             _ => {
@@ -342,6 +358,13 @@ mod tests {
     }
 
     #[test]
+    fn test_status_code_unsupported_algorithm_returns_401() {
+        let error = Error::UnsupportedAlgorithm(jsonwebtoken::Algorithm::HS256);
+        assert_eq!(error.status_code(), 401);
+        assert_eq!(error.www_authenticate(), "Bearer");
+    }
+
+    #[test]
     fn test_status_code_key_not_found_returns_401() {
         assert_eq!(Error::KeyNotFound("kid".into()).status_code(), 401);
     }
@@ -369,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn test_status_code_transport_returns_500() {
-        assert_eq!(Error::Transport(make_transport_error()).status_code(), 500);
+    fn test_status_code_transport_returns_502() {
+        assert_eq!(Error::Transport(make_transport_error()).status_code(), 502);
     }
 }

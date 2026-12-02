@@ -41,17 +41,50 @@ impl SlidingWindow {
         self.current_window.load(Ordering::Acquire).saturating_add(1) < window
     }
 
-    pub fn check(&self, now_ms: u64) -> RateLimitResult {
-        let window_size_ms = self.window_secs * 1000;
-        let window = now_ms / window_size_ms;
+    /// Moves the state forward to `window` when it is newer than the current one.
+    fn roll_to(&self, window: u64) {
         let current = self.current_window.load(Ordering::Acquire);
-
-        if current != window && self.current_window.compare_exchange(current, window, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        if current < window && self.current_window.compare_exchange(current, window, Ordering::AcqRel, Ordering::Acquire).is_ok()
         {
             let old = self.current_count.swap(0, Ordering::AcqRel);
             self.previous_count.store(old, Ordering::Release);
             self.previous_window.store(current, Ordering::Release);
         }
+    }
+
+    /// Adds `count` requests that another replica admitted at `at_ms`. Counts per window
+    /// only add up, so replicas that exchange what they admitted converge to the count of
+    /// one limiter that saw every request. Requests of windows that no longer count are
+    /// dropped.
+    pub fn absorb(&self, at_ms: u64, count: u64) {
+        let window = at_ms / (self.window_secs * 1000);
+        self.roll_to(window);
+
+        let current = self.current_window.load(Ordering::Acquire);
+        if current == window {
+            self.current_count.fetch_add(count, Ordering::AcqRel);
+            return;
+        }
+        if window.saturating_add(1) != current {
+            return;
+        }
+
+        let previous = self.previous_window.load(Ordering::Acquire);
+        if previous == window {
+            self.previous_count.fetch_add(count, Ordering::AcqRel);
+        } else if previous < window
+            && self.previous_window.compare_exchange(previous, window, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            self.previous_count.store(count, Ordering::Release);
+        } else {
+            self.previous_count.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    pub fn check(&self, now_ms: u64) -> RateLimitResult {
+        let window_size_ms = self.window_secs * 1000;
+        let window = now_ms / window_size_ms;
+        self.roll_to(window);
 
         let elapsed = now_ms % window_size_ms;
         let weight = (window_size_ms - elapsed) as f64 / window_size_ms as f64;
@@ -126,6 +159,7 @@ mod tests {
             identifier: LimiterIdentifier::Ip,
             skip_patterns: None,
             scope: 0,
+            key_hasher: Default::default(),
         }
     }
 

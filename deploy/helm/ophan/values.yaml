@@ -1,0 +1,143 @@
+replicaCount: 2
+
+image:
+    repository: ghcr.io/zsweiter/ophan
+    # Defaults to the chart appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Settings rendered into the `master` block. Changing them restarts the pods (the master
+# file checksum is a pod annotation); gateway files are reloaded in place instead.
+master:
+    workers: auto
+    log:
+        format: json
+        level: warn
+        accessLog: true
+    admin:
+        port: 9090
+        metricsPath: /metrics
+        healthPath: /
+    shutdown:
+        # Time the pod keeps serving after it reports not ready, so endpoints and load
+        # balancers stop sending new connections first.
+        drainDelay: 10s
+        # Time in-flight requests get once the listeners are closed.
+        timeout: 20s
+    # Interval at which changed gateway files are applied; "false" to disable.
+    reloadWatch: 10s
+    tracing:
+        enabled: false
+        propagate: ["w3c"]
+        otlp:
+            # For example http://opentelemetry-collector.observability:4318
+            endpoint: ""
+            sample: 1
+
+# Port of the gateway listener in the pod. Above 1024 so it binds without capabilities.
+containerPort: 8080
+
+# Gateway files, mounted in /etc/ophan/gateways. Their listener must use `containerPort`.
+gateways:
+    edge.conf: |
+        name = "edge"
+
+        listeners {
+            listener "http" {
+                address   = "0.0.0.0:8080"
+                protocols = ["http1", "http2"]
+            }
+        }
+
+        upstreams {
+            upstream "api" {
+                discovery {
+                    driver           = "dns"
+                    dns              = "api.default.svc.cluster.local:8080"
+                    refresh_interval = "5s"
+                }
+            }
+        }
+
+        routes {
+            route "/*" {
+                hosts   = ["*"]
+                backend = upstream("api")
+            }
+        }
+
+# Must exceed master.shutdown.drainDelay + master.shutdown.timeout + 5s.
+terminationGracePeriodSeconds: 45
+
+service:
+    type: ClusterIP
+    port: 80
+    annotations: {}
+    # externalTrafficPolicy: Local keeps the client address on LoadBalancer/NodePort services.
+    externalTrafficPolicy: ""
+
+adminService:
+    enabled: true
+    type: ClusterIP
+    annotations: {}
+
+serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+        type: RuntimeDefault
+
+securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+        drop: ["ALL"]
+
+resources:
+    requests:
+        cpu: 250m
+        memory: 64Mi
+    limits:
+        memory: 256Mi
+
+env: []
+
+# TLS certificates and other files, for example from a Secret:
+#   extraVolumes:
+#     - name: certs
+#       secret: { secretName: edge-tls }
+#   extraVolumeMounts:
+#     - name: certs
+#       mountPath: /etc/ophan/certs
+#       readOnly: true
+extraVolumes: []
+extraVolumeMounts: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

@@ -4,8 +4,8 @@ mod context;
 pub use config::{AllowedOrigins, CorsConfig, OriginPattern};
 pub use context::CorsContext;
 
-use crate::gateway::OphanCtx;
 use crate::middlewares::FilterAction;
+use crate::middlewares::PolicyScope;
 use ophan_net::http::header::wire;
 
 use http::{HeaderValue, Method, StatusCode, header};
@@ -28,7 +28,7 @@ impl CorsMiddleware {
     /// For preflight requests, this method populates the CORS context, updates
     /// the required `Vary` headers, and returns an early `204 No Content`
     /// response.
-    pub fn on_request(&self, request: &RequestParts, config: &CorsConfig, ctx: &mut OphanCtx) -> FilterAction {
+    pub fn on_request(&self, request: &RequestParts, config: &CorsConfig, ctx: &mut PolicyScope<'_>) -> FilterAction {
         // If the request does not have Origin header, the request is outside the scope of CORS
         let Some(origin_value) = request.headers.get(header::ORIGIN) else {
             // See https://fetch.spec.whatwg.org/#cors-protocol-and-http-caches
@@ -134,7 +134,7 @@ impl CorsMiddleware {
 #[cfg(test)]
 mod cors_tests {
     use super::*;
-    use crate::gateway::OphanCtx;
+    use crate::middlewares::TestScope;
     use http::{HeaderName, HeaderValue, Method, StatusCode, header};
     use ophan_net::proxy::RequestParts;
 
@@ -165,7 +165,8 @@ mod cors_tests {
     fn on_request_no_origin_returns_continue() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[]);
 
         let action = mw.on_request(&req, &config, &mut ctx);
@@ -178,7 +179,8 @@ mod cors_tests {
     fn on_request_no_origin_adds_vary_when_not_allow_all() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[]);
 
         let _ = mw.on_request(&req, &config, &mut ctx);
@@ -191,7 +193,8 @@ mod cors_tests {
     fn on_request_no_origin_skips_vary_when_allow_all() {
         let mw = CorsMiddleware::new();
         let config = config_allow_all();
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[]);
 
         let _ = mw.on_request(&req, &config, &mut ctx);
@@ -205,7 +208,8 @@ mod cors_tests {
     fn on_request_preflight_without_acrm_returns_continue() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::OPTIONS, &[("origin", "https://example.com")]);
 
         let action = mw.on_request(&req, &config, &mut ctx);
@@ -220,7 +224,8 @@ mod cors_tests {
     fn on_request_normal_matching_origin_sets_context() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["*.example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[("origin", "https://api.example.com")]);
 
         let action = mw.on_request(&req, &config, &mut ctx);
@@ -235,7 +240,8 @@ mod cors_tests {
     fn on_request_normal_non_matching_origin_no_allow() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[("origin", "https://evil.com")]);
 
         let action = mw.on_request(&req, &config, &mut ctx);
@@ -249,7 +255,8 @@ mod cors_tests {
     fn on_request_normal_adds_vary_origin_when_not_allow_all() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[("origin", "https://example.com")]);
 
         let _ = mw.on_request(&req, &config, &mut ctx);
@@ -263,7 +270,8 @@ mod cors_tests {
     fn on_request_preflight_matching_returns_204() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(
             Method::OPTIONS,
             &[("origin", "https://example.com"), ("access-control-request-method", "POST")],
@@ -283,7 +291,8 @@ mod cors_tests {
     fn on_request_preflight_captures_acr_headers() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(
             Method::OPTIONS,
             &[
@@ -303,7 +312,8 @@ mod cors_tests {
     fn on_request_preflight_non_matching_origin_no_allow() {
         let mw = CorsMiddleware::new();
         let config = config_allow_list(&["https://example.com"]);
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(
             Method::OPTIONS,
             &[("origin", "https://evil.com"), ("access-control-request-method", "POST")],
@@ -325,7 +335,8 @@ mod cors_tests {
         let mut config = config_allow_list(&["*.example.com"]);
         config.allow_credentials = true;
         let mw = CorsMiddleware::new();
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[("origin", "https://api.example.com")]);
 
         let _ = mw.on_request(&req, &config, &mut ctx);
@@ -339,7 +350,8 @@ mod cors_tests {
         let mut config = config_allow_all();
         config.allow_credentials = true;
         let mw = CorsMiddleware::new();
-        let mut ctx = OphanCtx::new();
+        let mut owned = TestScope::default();
+        let mut ctx = owned.scope();
         let req = build_request(Method::GET, &[("origin", "https://example.com")]);
 
         let _ = mw.on_request(&req, &config, &mut ctx);

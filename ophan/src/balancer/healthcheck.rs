@@ -5,10 +5,9 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::balancer::Upstream;
 use crate::balancer::backend::BackendAddr;
+use crate::balancer::{LoadBalancer, Upstream};
 use crate::config::HealthCheckConfig;
-use crate::state::AppContext;
 
 const CHECK_CONCURRENCY: usize = 8;
 
@@ -18,20 +17,21 @@ pub struct HealthChecker;
 impl HealthChecker {
     /// Starts the checks of every upstream of `context` whose interval elapsed. Upstreams are
     /// read from the context given on each call, so a hot reload is picked up.
-    pub fn check_due(context: &Arc<AppContext>, now_ms: u64) {
-        for (idx, upstream) in context.load_balancer.upstreams().iter().enumerate() {
+    pub fn check_due(balancer: &LoadBalancer, now_ms: u64) {
+        let upstreams = Arc::clone(&balancer.upstreams());
+
+        for (idx, upstream) in upstreams.iter().enumerate() {
             if !upstream.is_due(now_ms) || upstream.checking.swap(true, Ordering::AcqRel) {
                 continue;
             }
 
             upstream.mark_checked(now_ms);
 
-            let context = Arc::clone(context);
+            let upstreams = Arc::clone(&upstreams);
             tokio::spawn(async move {
-                if let Some(upstream) = context.load_balancer.upstreams().get(idx) {
-                    Self::check_upstream(upstream).await;
-                    upstream.checking.store(false, Ordering::Release);
-                }
+                let upstream = &upstreams[idx];
+                Self::check_upstream(upstream).await;
+                upstream.checking.store(false, Ordering::Release);
             });
         }
     }

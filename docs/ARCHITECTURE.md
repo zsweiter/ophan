@@ -266,8 +266,8 @@ while focusing on:
 
 - JWT authentication
 - OAuth2 / OIDC
-- API keys (planed)
-- RBAC (planed)
+- API keys (planned)
+- RBAC (planned)
 - CORS
 - Rate limiting
 - Quotas 

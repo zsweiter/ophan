@@ -19,7 +19,8 @@ const cleanHref = isExternal
     ? href
     : `/${href}`;
 
-const finalUrl = isExternal ? href : `${cleanBase}${cleanHref}`;
+const hasBase = cleanBase !== '' && (cleanHref === cleanBase || cleanHref.startsWith(`${cleanBase}/`));
+const finalUrl = isExternal || hasBase ? href : `${cleanBase}${cleanHref}`;
 ---
 
 <a href={finalUrl} {...props}>

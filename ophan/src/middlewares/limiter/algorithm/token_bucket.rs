@@ -53,6 +53,17 @@ impl TokenBucket {
         self.tat_ns.load(Ordering::Acquire) <= now_ms.saturating_mul(NANOS_PER_MS)
     }
 
+    /// Takes `count` tokens that another replica handed out at `now_ms`. A token taken
+    /// anywhere moves the theoretical arrival time forward by the same emission interval, so
+    /// replicas that exchange what they admitted converge to the state of one bucket.
+    pub fn absorb(&self, now_ms: u64, count: u64) {
+        let now = now_ms.saturating_mul(NANOS_PER_MS);
+        let spent = self.emission_ns.saturating_mul(count);
+        let _ = self.tat_ns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |tat| {
+            Some(tat.max(now).saturating_add(spent))
+        });
+    }
+
     pub fn check(&self, now_ms: u64) -> RateLimitResult {
         if self.emission_ns == 0 {
             return RateLimitResult {
@@ -111,6 +122,7 @@ mod tests {
             identifier: LimiterIdentifier::Ip,
             skip_patterns: None,
             scope: 0,
+            key_hasher: Default::default(),
         }
     }
 

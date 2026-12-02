@@ -27,10 +27,10 @@ where
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Claims {
-    pub sub: String,
+    pub sub: Option<String>,
 
     pub exp: usize,
-    pub iat: usize,
+    pub iat: Option<usize>,
 
     pub nbf: Option<usize>,
     pub iss: Option<String>,
@@ -56,7 +56,8 @@ impl Claims {
     pub fn encode_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         #[derive(Serialize)]
         struct ClaimsRefEncoder<'a> {
-            user_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            user_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             scope: Option<&'a str>,
             #[serde(flatten)]
@@ -64,7 +65,7 @@ impl Claims {
         }
 
         let encoder = ClaimsRefEncoder {
-            user_id: &self.sub,
+            user_id: self.sub.as_deref(),
             scope: self.scope.as_deref(),
             extra: &self.extra_data,
         };
@@ -93,7 +94,7 @@ impl Claims {
     #[inline]
     pub fn get_by_dot(&self, path: &str) -> Option<&str> {
         match path {
-            "sub" => return Some(&self.sub),
+            "sub" => return self.sub.as_deref(),
             "iss" => return self.iss.as_deref(),
             "scope" => return self.scope.as_deref(),
             _ => {},
@@ -133,9 +134,9 @@ mod tests {
 
     fn make_claims() -> Claims {
         Claims {
-            sub: "user-1".into(),
+            sub: Some("user-1".into()),
             exp: 999,
-            iat: 100,
+            iat: Some(100),
             nbf: Some(100),
             iss: Some("https://issuer.example.com".into()),
             aud: Some(vec!["https://aud.example.com".into()]),
@@ -200,6 +201,20 @@ mod tests {
 
         let encoded = claims.encode_bytes().unwrap();
         assert!(!encoded.is_empty());
+    }
+
+    #[test]
+    fn test_claims_encode_without_sub() {
+        use base64::Engine;
+
+        let mut claims = make_claims();
+        claims.sub = None;
+        claims.extra_data.insert("client_id".into(), Value::String("billing".into()));
+
+        let decoded = URL_SAFE_NO_PAD.decode(claims.encode_bytes().unwrap()).unwrap();
+        let json: Value = serde_json::from_slice(&decoded).unwrap();
+        assert!(json.get("user_id").is_none(), "{json}");
+        assert_eq!(json["client_id"], "billing");
     }
 
     #[test]

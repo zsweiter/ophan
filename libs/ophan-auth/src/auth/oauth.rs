@@ -235,7 +235,7 @@ impl OAuthClient {
     ) -> Result<(Arc<OidcConfiguration>, Option<Duration>)> {
         let response = http_client.get(discovery_url.as_str()).timeout(FETCH_TIMEOUT).send().await?.error_for_status()?;
         let ttl = Self::cache_ttl(configured_ttl, CacheControl::from(response.headers()).ttl(), default_ttl);
-        let config: OidcConfiguration = response.json()?;
+        let config: OidcConfiguration = response.json().map_err(|e| Error::InvalidDiscovery(format!("{discovery_url}: {e}")))?;
 
         Ok((Arc::new(config), Some(ttl)))
     }
@@ -321,10 +321,9 @@ impl OAuthClient {
 
     /// Exchanges `body` for a token at the endpoint configured by `config`.
     ///
-    /// For [`AuthMode::Oidc`], the token endpoint is taken from
-    /// `config.oauth_client` if explicitly set, otherwise from the endpoint
-    /// discovered via the provider's OIDC metadata. For all other auth
-    /// modes, the endpoint must be explicitly configured.
+    /// The token endpoint is taken from `config.oauth_client` if explicitly
+    /// set, otherwise from the provider's OIDC metadata: the discovery URL of
+    /// [`AuthMode::Oidc`], or the client's discovery URL for the other modes.
     pub async fn request_token(
         &self,
         config: &AuthConfig,
@@ -338,7 +337,21 @@ impl OAuthClient {
             request = request.header("DPoP", proof);
         }
 
-        let response = request.send().await?.error_for_status()?;
+        let response = request.send().await?;
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            #[derive(serde::Deserialize)]
+            struct OAuthError {
+                error: String,
+            }
+
+            let code = serde_json::from_slice::<OAuthError>(&response.bytes()).ok().map(|e| e.error);
+            return Err(match code.as_deref() {
+                Some("invalid_grant") => Error::RefreshRejected,
+                Some(code) => Error::ProviderStatus(format!("{} {code}", status.as_u16())),
+                None => Error::ProviderStatus(status.as_u16().to_string()),
+            });
+        }
 
         Ok(response.json()?)
     }
@@ -346,19 +359,22 @@ impl OAuthClient {
     /// Determines the token endpoint to use for `config`, per the resolution
     /// order documented on [`Self::request_token`].
     async fn resolve_token_endpoint<'a>(&'a self, config: &'a AuthConfig) -> Result<Cow<'a, str>> {
-        if let Some(endpoint) = config.oauth_client.as_ref().and_then(|c| c.token_endpoint.as_deref()) {
+        let client = config.oauth_client.as_ref();
+        if let Some(endpoint) = client.and_then(|c| c.token_endpoint.as_deref()) {
             return Ok(Cow::Borrowed(endpoint));
         }
 
-        match &config.auth_mode {
-            AuthMode::Oidc { discovery_url } => {
-                let discovery = self.discover(discovery_url, config.key_cache_ttl).await?;
+        let discovery_url = match &config.auth_mode {
+            AuthMode::Oidc { discovery_url } => discovery_url.as_str(),
+            _ => client.and_then(|c| c.discovery_url.as_deref()).ok_or(Error::ClientNotConfigured)?,
+        };
 
-                Ok(Cow::Owned(discovery.token_endpoint.to_owned()))
-            },
-
-            _ => Err(Error::ClientNotConfigured),
-        }
+        let discovery = self.discover(discovery_url, config.key_cache_ttl).await?;
+        discovery.token_endpoint.clone().map(Cow::Owned).ok_or_else(|| {
+            Error::InvalidDiscovery(format!(
+                "{discovery_url} has no token_endpoint; set refresh {{ endpoint = ... }}"
+            ))
+        })
     }
 }
 

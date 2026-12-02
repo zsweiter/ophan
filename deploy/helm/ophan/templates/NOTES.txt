@@ -1,0 +1,9 @@
+Ophan {{ .Chart.AppVersion }} is deployed as {{ include "ophan.fullname" . }}.
+
+Traffic:  service {{ include "ophan.fullname" . }} port {{ .Values.service.port }}
+{{- if .Values.adminService.enabled }}
+Admin:    service {{ include "ophan.fullname" . }}-admin port {{ .Values.master.admin.port }} ({{ .Values.master.admin.metricsPath }}, {{ trimSuffix "/" .Values.master.admin.healthPath }}/readyz)
+{{- end }}
+
+Gateway files are reloaded in place every {{ .Values.master.reloadWatch }}; changes to the
+master settings roll the pods.

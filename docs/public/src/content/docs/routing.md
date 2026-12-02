@@ -24,6 +24,8 @@ routes {
 }
 ```
 
+Without `hosts` a route only answers the local machine; see [Hosts](#hosts).
+
 ## Route Pattern Reference
 
 | Type                   | DSL Pattern          | Example Match                          | Example No Match  |
@@ -34,23 +36,129 @@ routes {
 | Param + wildcard mix   | `/users/:id/posts/*` | `/users/1/posts/a/b`, `/users/1/posts` | `/users/1/x`      |
 | Catch-all              | `/*`                 | any path                               | —                 |
 
+- When several patterns match a path, the most specific wins: an exact path, then a parameter,
+  then a wildcard. `/users/me`, `/users/:id` and `/users/*` can be declared together:
+  `/users/me` takes the first, `/users/42` the second and `/users/42/avatar.png` the third.
+- A wildcard also serves the methods that a more specific pattern of the same path does not
+  route: with `GET /users/:id` and `/users/*`, `POST /users/42` reaches the wildcard.
 - `/x/*` also matches `/x` and `/x/`, for the methods that `/x` does not route itself.
 - A trailing slash is ignored on both the pattern and the request (`/users/` ≡ `/users`).
 - Before routing, the request path is normalized: `.` and `..` segments are resolved,
   repeated slashes are merged and percent-encoded unreserved characters are decoded.
   Upstreams and policies see the normalized path.
+- The request target must be a path starting with `/` (`OPTIONS *` is accepted too); anything
+  else, such as `GET admin/secret`, gets `400`. A full URL (`GET http://host/path`) is routed
+  by its path and forwarded as a path; its host must be the one in the `Host` header.
 
-## Host Filtering
+## Route Parameters
 
-Restrict a route to specific hostnames via the `Host` header. The route is registered on
-every listed host; host matching ignores case, the port and a trailing dot:
+The values of `:name` (or `{name}`) segments and of a trailing `*`, written `{*}`, can be
+used in the [rewritten path](/rewriting#rewriting-with-route-parameters) and in the headers
+sent to the upstream:
+
+```hcl
+path "/users/:id/*" {
+    backend = upstream("accounts")
+
+    rewrite { path = "/v2/accounts/{id}/{*}" }
+
+    headers {
+        request_upstream { set = { "X-User-Id" = "{id}" } }
+    }
+}
+```
+
+`GET /users/42/orders/7?page=2` reaches the upstream as `/v2/accounts/42/orders/7?page=2`
+with `X-User-Id: 42`.
+
+- Values are passed as they appear in the URL, still percent-encoded (`a%20b`), so they
+  cannot add path segments or break a header.
+- A `{*}` that matched nothing, as for `/users/42`, is empty.
+- `{name}` must be a parameter of the route; the configuration is rejected otherwise. Text
+  in braces that is not a name, such as `{not a param}`, is kept as written.
+- Use either `:name` or `{name}` in one pattern, not both.
+
+## Hosts
+
+Every route answers a set of hosts, compared with the `Host` header (`:authority` on HTTP/2).
+Matching ignores case, the port and a trailing dot: the port belongs to the
+[listener](/listeners), as `listen` does in nginx.
 
 ```hcl
 path "/" {
-    hosts = ["blob.domain.com", "storage.domain.com"]
+    hosts   = ["blob.domain.com", "storage.domain.com"]
     backend = static("/var/www/public")
 }
 ```
+
+| `hosts`                     | The route answers                                                                       |
+| --------------------------- | --------------------------------------------------------------------------------------- |
+| `["api.example.com"]`       | That name only                                                                          |
+| `["*.example.com"]`         | Any subdomain (`www.example.com`, `a.b.example.com`), not `example.com` itself          |
+| `["10.0.0.7", "::1"]`       | Those IP addresses (IPv6 without brackets)                                              |
+| `["*"]`                     | Any host that no other route lists                                                      |
+| *not set*                   | The local machine only: `localhost`, `*.localhost`, `127.0.0.1` and `::1`               |
+
+When several routes could serve a host, the most specific one wins: an exact name, then a
+wildcard, then `"*"`. Each host has its own routes: a request for `api.example.com` is not
+served by a path that only a `"*"` route declares when `api.example.com` has routes of its own.
+
+A route without `hosts` only answers the local machine, so a configuration written on a laptop
+works there without any setup and does not answer arbitrary names once deployed. To serve every
+host, as behind a load balancer whose health checks use the instance IP, or in Kubernetes and
+Docker where clients use the service name, write `hosts = ["*"]`.
+
+`ophan -t` rejects hosts with a port (`"localhost:8080"`), brackets (`"[::1]"`) or a misplaced
+wildcard (`"api.*"`, `"*example.com"`).
+
+Requests without a host, or with an empty one, get `400`, as HTTP/1.1 requires.
+
+> **The host is not access control.** The `Host` header is written by the client: anyone can
+> send `Host: localhost` to a public listener. Hosts choose the routes and protect against DNS
+> rebinding and links generated with a forged host, but to keep a route private, bind its
+> listener to `127.0.0.1`, use the listener `firewall`, or an `auth` policy.
+
+### Local development
+
+Browsers send the host you type, port included (`Host: localhost:8080`). Three ways to work with
+the production host names on your machine:
+
+**1. `*.localhost`, no setup.** Chrome, Edge, Firefox and `curl` resolve any name under
+`localhost` to `127.0.0.1` on their own. List it next to the production name:
+
+```hcl
+path "/*" {
+    hosts   = ["api.example.com", "api.localhost"]
+    backend = upstream("api")
+}
+```
+
+and open `http://api.localhost:8080`. Safari and most HTTP libraries (Python, Node.js, Postman)
+ask the operating system instead, which only knows `localhost`; use option 2 for them.
+
+**2. The hosts file.** Map the production name (or a made-up one) to your machine. Use the
+`.test` top-level domain for made-up names: it is reserved for this, while `.dev` and `.local`
+are not safe choices (`.dev` is a real domain that forces HTTPS, `.local` belongs to mDNS).
+
+```text
+127.0.0.1   api.example.test app.example.test
+::1         api.example.test app.example.test
+```
+
+| System  | File                                    | Edit with                                                 | Then                                                        |
+| ------- | --------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------- |
+| Linux   | `/etc/hosts`                            | `sudo nano /etc/hosts`                                    | Nothing; with systemd-resolved, `resolvectl flush-caches`   |
+| macOS   | `/etc/hosts`                            | `sudo nano /etc/hosts`                                    | `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder` |
+| Windows | `C:\Windows\System32\drivers\etc\hosts`  | Notepad, started with **Run as administrator**            | `ipconfig /flushdns` in a terminal                          |
+
+On Windows some antivirus programs block or undo changes to the hosts file; allow the change
+when asked. Browsers keep their own DNS cache for about a minute, so restart the browser if a
+new name does not resolve. Remove the lines when you no longer need them.
+
+**3. Without a name.** Send the header yourself: `curl -H "Host: api.example.com" http://localhost:8080/`.
+
+The Android emulator reaches your machine as `10.0.2.2`, and a phone on the same network by
+your computer's LAN address; add those to `hosts` in your local configuration, or use `"*"`.
 
 ## HTTP Methods
 
@@ -62,6 +170,9 @@ path "/api/*" {
     backend = upstream("api")
 }
 ```
+
+A request with another method gets `405 Method Not Allowed` with an `Allow` header listing
+the methods of the path.
 
 ## Client Protocols
 
@@ -178,7 +289,7 @@ routes {
   first match that has a CORS policy.
 - **Inheritance:** `backend` (with its `static_config`), `rewrite`, `timeouts`, `streaming` and
   `protocols` are replaced as a whole by the match. `policies` are merged by kind, and
-  `<kind> = off` removes an inherited one. `inbound_headers`/`outbound_headers` are merged by
+  `<kind> = off` removes an inherited one. `headers` are merged stage by stage and by
   header name; on the same header the match wins.
 - `hosts` is not allowed inside a host block, and `methods` is not allowed inside a match:
   write them after `host` and in the pattern.

@@ -1,13 +1,19 @@
 pub mod error;
-pub mod pid;
-pub mod upgrade;
 pub mod xdp;
 
-#[cfg(unix)]
+#[cfg(feature = "upgrade")]
+pub mod pid;
+#[cfg(feature = "upgrade")]
+pub mod upgrade;
+
+#[cfg(all(unix, feature = "upgrade"))]
 pub mod release;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "upgrade"))]
 pub mod systemd;
+
+#[cfg(unix)]
+pub mod open_files;
 
 #[cfg(unix)]
 pub mod unix_signal;

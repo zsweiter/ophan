@@ -7,8 +7,6 @@ order: 600
 
 Ophan can serve static files directly from the local filesystem, eliminating the need for a separate web server.
 
-> **⚠️ In development** — Static serving is being implemented.
-
 ---
 
 ## Configuration
@@ -24,7 +22,9 @@ routes {
 }
 ```
 
-The `static` backend takes a single filesystem path as its root.
+The `static` backend takes a single filesystem path as its root. The whole request path is
+looked up under it, as with the `root` directive of nginx: with the route above,
+`/static/css/app.css` is served from `/var/www/public/static/css/app.css`.
 
 ## Static Configuration
 
@@ -65,7 +65,7 @@ static_config {
 }
 ```
 
-Additional protections planned: path traversal protection, extension filtering, and signed asset URLs.
+Paths that try to climb out of the root (`..`, `%2e%2e`, encoded slashes) never reach files outside it. Extension filtering and signed asset URLs are planned.
 
 ## Use Cases
 

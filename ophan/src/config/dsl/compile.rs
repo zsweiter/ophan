@@ -8,13 +8,11 @@ use ahash::AHashMap;
 use ahash::HashMapExt;
 use ahash::HashSetExt;
 use ahash::{HashMap, HashSet};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flatkit::matchers::{GlobPattern, PathMatcherSet};
 use flatkit::net::IpNet;
 use flatkit::str::ImmerStr;
 use http::HeaderName;
 use http::HeaderValue;
-use http::header;
 use ophan_auth::crypto::{Algorithm, HmacAlg};
 use ophan_auth::{AuthConfig as InnerAuthConfig, AuthMode, JwtValidatorConfig, OAuthClientConfig};
 use ophan_net::http::HttpMethodSet;
@@ -29,6 +27,7 @@ use ophan_static::FsFlags;
 
 use crate::balancer::BalanceStrategy;
 use crate::config::get_max_thread_size;
+use crate::routing::params::{ParamTemplate, RouteParams};
 
 use crate::middlewares::auth::AuthConfig;
 use crate::middlewares::auth::TokenSource;
@@ -38,6 +37,7 @@ use crate::middlewares::limiter::LimiterConfig;
 use crate::middlewares::limiter::LimiterIdentifier;
 use crate::middlewares::limiter::LimiterRate;
 use crate::middlewares::limiter::RateLimitAlgorithm;
+use crate::middlewares::rewrites::{RewriteEngine, TrailingSlashAction, UriRewrite, check_target};
 
 use super::blocks::*;
 use super::parser::parse_raw_master;
@@ -120,17 +120,11 @@ pub fn compile(raw: &RawConfig) -> CResult<OphanConfig> {
 pub fn get_config_pid(config_path: &Path) -> Option<PathBuf> {
     let content = std::fs::read_to_string(config_path).ok()?;
     let raw = parse_raw_master(&content).ok()?;
-    let pid = raw.pid.trim();
+    let pid = raw.pid?.trim();
     if pid.is_empty() { None } else { Some(PathBuf::from(pid)) }
 }
 
 fn compile_master(raw: &RawMaster, errors: &mut Vec<CompileError>) -> MasterConfig {
-    let name = raw.name.to_string();
-    let user = raw.user.to_string();
-    let pid = raw.pid.to_string();
-    let error_log = raw.error_log.to_string();
-    let includes: Vec<String> = raw.includes.iter().map(|s| s.to_string()).collect();
-
     let max_threads_size = get_max_thread_size().max(1);
     let workers = match &raw.workers {
         RawWorkers::Auto => max_threads_size,
@@ -154,40 +148,238 @@ fn compile_master(raw: &RawMaster, errors: &mut Vec<CompileError>) -> MasterConf
         },
     };
 
-    let metrics = raw.metrics.as_ref().and_then(|m| compile_metrics(m, errors));
+    let pid = raw.pid.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    if pid.is_some() && !cfg!(all(unix, feature = "upgrade")) {
+        errors.push(CompileError::warning(
+            "master: 'pid' is ignored, this build has no zero-downtime upgrade".to_string(),
+        ));
+    }
 
     MasterConfig {
-        name: name.into(),
-        user,
+        name: raw.name.into(),
+        user: raw.user.map(str::to_string),
         workers,
         pid,
-        error_log,
-        includes: includes.into_boxed_slice(),
-        metrics,
+        max_open_files: raw.max_open_files.filter(|&limit| {
+            if limit < 64 {
+                errors.push(CompileError::new(format!(
+                    "max_open_files = {limit} is too low to serve, use at least 64"
+                )));
+            }
+            limit >= 64
+        }),
+        includes: raw.includes.iter().map(|s| s.to_string()).collect(),
+        log: raw.log.as_ref().map(|log| compile_log(log, errors)).unwrap_or_default(),
+        admin: raw.admin.as_ref().and_then(|admin| compile_admin(admin, errors)),
+        shutdown: raw.shutdown.as_ref().map(compile_shutdown).unwrap_or_default(),
+        reload: ReloadConfig { watch: raw.reload.as_ref().and_then(|r| r.watch).flatten() },
+        tracing: raw.tracing.as_ref().map(|t| compile_tracing(t, errors)).unwrap_or_default(),
     }
 }
 
-fn compile_metrics(raw: &RawMetrics, errors: &mut Vec<CompileError>) -> Option<MetricsConfig> {
+fn compile_log_output(block: &str, output: &str, errors: &mut Vec<CompileError>) -> LogOutput {
+    if output.trim().is_empty() {
+        errors.push(CompileError::new(format!(
+            "{block}: 'output' must be stderr, stdout or a file path"
+        )));
+    }
+    LogOutput::from(output)
+}
+
+fn compile_log(raw: &RawLog, errors: &mut Vec<CompileError>) -> LogConfig {
+    fn parse<T: FromStr<Err = String> + Default>(what: &str, raw: Option<&str>, errors: &mut Vec<CompileError>) -> T {
+        raw.map_or(Ok(T::default()), T::from_str).unwrap_or_else(|e| {
+            errors.push(CompileError::new(format!("logging: {what}: {e}")));
+            T::default()
+        })
+    }
+
+    let format = parse::<LogFormat>("format", raw.format, errors);
+    let level = parse::<LogLevel>("level", raw.level, errors);
+
+    let output = raw.output.map(|o| compile_log_output("logging", o, errors)).unwrap_or_default();
+
+    let access_log = raw.access_log.as_ref().and_then(|access| {
+        let output = access.output.map_or(LogOutput::Stdout, |o| compile_log_output("access_log", o, errors));
+        access.enabled.unwrap_or(true).then_some(output)
+    });
+
+    LogConfig { format, level, output, access_log }
+}
+
+fn compile_admin_endpoint(
+    what: &str,
+    raw: Option<RawAdminEndpoint>,
+    default: &str,
+    errors: &mut Vec<CompileError>,
+) -> Option<String> {
+    match raw.unwrap_or(RawAdminEndpoint::Enabled(true)) {
+        RawAdminEndpoint::Enabled(false) => None,
+        RawAdminEndpoint::Enabled(true) => Some(default.to_string()),
+        RawAdminEndpoint::Path(path) if !path.starts_with('/') || path.bytes().any(|b| b.is_ascii_control() || b == b' ') => {
+            errors.push(CompileError::new(format!(
+                "admin: {what} path '{path}' must start with '/' and have no spaces"
+            )));
+            None
+        },
+        RawAdminEndpoint::Path(path) => {
+            Some(path.trim_end_matches('/').to_string()).filter(|p| !p.is_empty()).or(Some("/".into()))
+        },
+    }
+}
+
+fn compile_admin(raw: &RawAdmin, errors: &mut Vec<CompileError>) -> Option<AdminConfig> {
     let Some(listen) = raw.listen else {
-        errors.push(CompileError::new("metrics: 'listen' is required".to_string()));
+        errors.push(CompileError::new("admin: 'listen' is required".to_string()));
         return None;
     };
 
     let listen = match ListenerAddress::from_str(listen) {
         Ok(addr) => addr,
         Err(e) => {
-            errors.push(CompileError::new(format!("metrics: invalid listen address '{listen}': {e}")));
+            errors.push(CompileError::new(format!("admin: invalid listen address '{listen}': {e}")));
             return None;
         },
     };
 
-    let path = raw.path.unwrap_or("/metrics");
-    if !path.starts_with('/') {
-        errors.push(CompileError::new(format!("metrics: path '{path}' must start with '/'")));
-        return None;
+    let metrics = compile_admin_endpoint("metrics", raw.metrics, AdminConfig::DEFAULT_METRICS_PATH, errors);
+    let health = compile_admin_endpoint("health", raw.health, AdminConfig::DEFAULT_HEALTH_PATH, errors);
+
+    if metrics.is_none() && health.is_none() {
+        errors.push(CompileError::warning(
+            "admin: metrics and health are both disabled, the listener serves nothing",
+        ));
     }
 
-    Some(MetricsConfig { listen, path: path.to_string() })
+    if let (Some(metrics), Some(health)) = (&metrics, &health)
+        && AdminConfig::PROBES.iter().any(|probe| *metrics == AdminConfig::probe_path(health, probe))
+    {
+        errors.push(CompileError::new(format!(
+            "admin: metrics path '{metrics}' is one of the health probes under '{health}'"
+        )));
+    }
+
+    Some(AdminConfig { listen, metrics, health })
+}
+
+fn compile_shutdown(raw: &RawShutdown) -> ShutdownConfig {
+    let default = ShutdownConfig::default();
+    ShutdownConfig {
+        drain_delay: raw.drain_delay.unwrap_or(default.drain_delay),
+        timeout: raw.timeout.unwrap_or(default.timeout),
+    }
+}
+
+fn compile_tracing(raw: &RawTracing, errors: &mut Vec<CompileError>) -> TracingConfig {
+    let mut propagation = TracePropagation::default();
+    match &raw.propagate {
+        None => propagation.w3c = true,
+        Some(formats) => {
+            for format in formats {
+                match *format {
+                    "w3c" => propagation.w3c = true,
+                    "b3" => propagation.b3 = true,
+                    other => errors.push(CompileError::new(format!(
+                        "tracing: unknown propagation format '{other}', expected 'w3c' or 'b3'"
+                    ))),
+                }
+            }
+        },
+    }
+
+    let otlp = raw.otlp.as_ref().and_then(|otlp| {
+        let Some(endpoint) = otlp.endpoint else {
+            errors.push(CompileError::new("tracing: otlp: 'endpoint' is required"));
+            return None;
+        };
+
+        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+            errors.push(CompileError::new(format!(
+                "tracing: otlp: endpoint '{endpoint}' must be an http(s) URL"
+            )));
+            return None;
+        }
+
+        let sample = otlp.sample.unwrap_or(1.0);
+        if !(0.0..=1.0).contains(&sample) {
+            errors.push(CompileError::new(format!(
+                "tracing: otlp: sample {sample} must be between 0 and 1"
+            )));
+            return None;
+        }
+
+        Some(OtlpConfig { endpoint: endpoint.to_string(), sample })
+    });
+
+    if otlp.is_some() && !propagation.w3c {
+        errors.push(CompileError::new(
+            "tracing: otlp exports W3C traces, add \"w3c\" to 'propagate'",
+        ));
+    }
+
+    TracingConfig { propagation, otlp }
+}
+
+fn compile_discovery(
+    upstream: &str,
+    raw: &RawDiscovery,
+    has_static_servers: bool,
+    errors: &mut Vec<CompileError>,
+) -> Option<DiscoveryConfig> {
+    let error = |errors: &mut Vec<CompileError>, msg: String| {
+        errors.push(CompileError::new(format!("upstream '{upstream}': discovery: {msg}")));
+        None
+    };
+
+    if has_static_servers {
+        return error(errors, "use either 'static_servers' or 'discovery', not both".to_string());
+    }
+
+    let driver = match raw.driver {
+        None => return error(errors, "'driver' is required".to_string()),
+        Some("dns") => {
+            let Some(target) = raw.dns else {
+                return error(
+                    errors,
+                    "the dns driver needs 'dns', a name and a port such as \"api.internal:8080\"".to_string(),
+                );
+            };
+
+            let Some((host, port)) = target.rsplit_once(':') else {
+                return error(errors, format!("dns '{target}' needs a port, such as \"{target}:8080\""));
+            };
+
+            let port = match port.parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => return error(errors, format!("dns '{target}' has an invalid port '{port}'")),
+            };
+
+            let valid_host = !host.is_empty()
+                && host.len() <= 253
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                });
+
+            if !valid_host {
+                return error(errors, format!("dns '{target}' is not a valid DNS name"));
+            }
+
+            DiscoveryDriver::Dns { host: host.to_ascii_lowercase(), port, nameserver: None }
+        },
+        Some(other @ ("kubernetes" | "consul")) => {
+            return error(errors, format!("driver '{other}' is not supported yet, use 'dns'"));
+        },
+        Some(other) => return error(errors, format!("unknown driver '{other}', expected 'dns'")),
+    };
+
+    let refresh_interval = raw.refresh_interval.unwrap_or(DiscoveryConfig::DEFAULT_REFRESH_INTERVAL);
+    if refresh_interval < std::time::Duration::from_secs(1) {
+        return error(errors, "refresh_interval must be at least 1s".to_string());
+    }
+
+    Some(DiscoveryConfig { driver, refresh_interval, security: None })
 }
 
 struct GatewayScope<'a> {
@@ -472,12 +664,14 @@ fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option
         if let Some(ref request_size) = limits.request_size {
             listener.connection.max_request_size = Some(*request_size);
         }
+        listener.connection.max_header_size = limits.header_size;
     }
 
     // Compile timeouts
     if let Some(ref timeouts) = raw.timeouts {
         listener.connection.idle_timeout = timeouts.idle;
         listener.connection.keepalive_timeout = timeouts.keepalive;
+        listener.connection.header_timeout = timeouts.header;
     }
 
     let (firewall, xdp, trusted_proxies) = compile_listener_access(raw, &listener.address, errors);
@@ -508,6 +702,16 @@ fn compile_upstream(index: usize, raw: &RawUpstream, errors: &mut Vec<CompileErr
     };
 
     let servers = compile_servers(&name, &raw.static_servers, errors);
+    let discovery = raw
+        .discovery
+        .as_ref()
+        .and_then(|d| compile_discovery(&name, d, !raw.static_servers.is_empty(), errors));
+
+    if raw.discovery.is_none() && raw.static_servers.is_empty() {
+        errors.push(CompileError::new(format!(
+            "upstream '{name}': needs 'static_servers' or a 'discovery' block"
+        )));
+    }
     let health_check = match &raw.health_check {
         Some(hc) => match compile_health_check(hc) {
             Ok(h) => Some(h),
@@ -520,6 +724,7 @@ fn compile_upstream(index: usize, raw: &RawUpstream, errors: &mut Vec<CompileErr
     };
 
     let tls = raw.tls.as_ref().and_then(|tls| compile_upstream_tls(&name, tls, &servers, errors));
+    let circuit_breaker = raw.circuit_breaker.as_ref().and_then(|raw| compile_circuit_breaker(&name, raw, errors));
 
     Some(Arc::new(UpstreamConfig {
         id: UpstreamId(index),
@@ -528,9 +733,50 @@ fn compile_upstream(index: usize, raw: &RawUpstream, errors: &mut Vec<CompileErr
         tls,
         balance_strategy,
         health_check,
-        circuit_breaker: None,
-        discovery: None,
+        circuit_breaker,
+        discovery,
     }))
+}
+
+fn compile_circuit_breaker(name: &str, raw: &RawCircuitBreaker, errors: &mut Vec<CompileError>) -> Option<CircuitBreakerConfig> {
+    let defaults = CircuitBreakerConfig::default();
+    let ejection_time = raw.ejection_time.unwrap_or(defaults.ejection_time);
+    let config = CircuitBreakerConfig {
+        consecutive_failures: raw.consecutive_failures.unwrap_or(defaults.consecutive_failures),
+        failure_statuses: raw.failure_statuses.clone().map_or(defaults.failure_statuses, Vec::into_boxed_slice),
+        ejection_time,
+        max_ejection_time: raw.max_ejection_time.unwrap_or(defaults.max_ejection_time.max(ejection_time)),
+        max_ejection_percent: raw.max_ejection_percent.unwrap_or(defaults.max_ejection_percent),
+        max_requests: raw.max_requests,
+    };
+
+    let mut problems = Vec::new();
+    if config.consecutive_failures == 0 {
+        problems.push("consecutive_failures must be at least 1".to_string());
+    }
+    if let Some(status) = config.failure_statuses.iter().find(|s| !(400..=599).contains(*s)) {
+        problems.push(format!("failure_statuses: {status} is not a 4xx or 5xx status"));
+    }
+    if config.ejection_time.is_zero() {
+        problems.push("ejection_time must be greater than 0".to_string());
+    }
+    if config.max_ejection_time < config.ejection_time {
+        problems.push("max_ejection_time must not be shorter than ejection_time".to_string());
+    }
+    if config.max_ejection_percent > 100 {
+        problems.push("max_ejection_percent must be between 0 and 100".to_string());
+    }
+    if config.max_requests == Some(0) {
+        problems.push("max_requests must be at least 1".to_string());
+    }
+
+    if problems.is_empty() {
+        return Some(config);
+    }
+    for problem in problems {
+        errors.push(CompileError::new(format!("upstream '{name}': circuit_breaker {problem}")));
+    }
+    None
 }
 
 fn compile_upstream_tls(
@@ -640,6 +886,10 @@ fn parse_detailed_server(raw: &RawUpstreamServer) -> Result<UpstreamServer, Stri
         None => NetworkProtocol::default(),
     };
 
+    if raw.weight == 0 {
+        return Err(format!("server '{}': weight must be at least 1", raw.endpoint));
+    }
+
     let mut server = UpstreamServer::new(address);
 
     server.weight = raw.weight as u32;
@@ -717,13 +967,59 @@ fn expand_routes<'a>(raw: &[RawRoute<'a>], errors: &mut Vec<CompileError>) -> Ve
     routes.into_iter().map(|(route, _)| route).collect()
 }
 
-/// A host both lists serve; routes without hosts belong to the default host.
-fn shared_host<'a>(a: &[&'a str], b: &[&str]) -> Option<&'a str> {
-    match (a.is_empty(), b.is_empty()) {
-        (true, true) => Some("*"),
-        (false, false) => a.iter().copied().find(|h| b.iter().any(|o| o.eq_ignore_ascii_case(h))),
-        _ => None,
+/// A host both lists serve; routes without hosts serve the local host names.
+fn shared_host<'a>(a: &[&'a str], b: &[&'a str]) -> Option<&'a str> {
+    let (a, b) = (effective_hosts(a), effective_hosts(b));
+    a.iter().copied().find(|h| b.iter().any(|o| o.eq_ignore_ascii_case(h)))
+}
+
+/// Hosts a route serves: the listed ones, or the local host names when none is listed.
+fn effective_hosts<'a>(hosts: &[&'a str]) -> Vec<&'a str> {
+    if hosts.is_empty() {
+        ophan_router::LOCAL_HOSTS.to_vec()
+    } else {
+        hosts.to_vec()
     }
+}
+
+/// A host name as a route matches it: `*`, `*.suffix`, a name or an IP address, without a port.
+fn validate_host(host: &str) -> Result<(), String> {
+    if host == ophan_router::ANY_HOST {
+        return Ok(());
+    }
+
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+
+    if host.starts_with('[') {
+        return Err(format!("host '{host}': write IPv6 addresses without brackets"));
+    }
+
+    let name = host.strip_prefix("*.").unwrap_or(host);
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+
+    if trimmed.contains(':') {
+        return Err(format!(
+            "host '{host}': hosts match without the port; the port belongs to the listener"
+        ));
+    }
+
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.split('.').all(valid_label) {
+        return Err(format!(
+            "host '{host}' is not valid: use a name such as \"api.example.com\", a wildcard such as \"*.example.com\", an IP address, or \"*\" for any host"
+        ));
+    }
+
+    Ok(())
 }
 
 /// Methods a route accepts; none listed means all of them.
@@ -757,7 +1053,12 @@ fn check_upstream_protocols(path: &str, protocols: RouteProtocols, upstream: &Up
 
 fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<CompileError>) -> Option<Arc<RoutesConfig>> {
     let path = route.path.to_string();
-    let hosts: Vec<String> = route.hosts.iter().map(|s| s.to_string()).collect();
+    for host in &route.hosts {
+        if let Err(e) = validate_host(host) {
+            errors.push(CompileError::new(format!("route '{path}': {e}")));
+        }
+    }
+    let hosts = effective_hosts(&route.hosts).into_iter().map(str::to_string).collect::<Vec<_>>();
     let methods = HttpMethodSet::from_str_iter(&route.methods);
     let backend = compile_route_backend(route, scope, errors)?;
 
@@ -821,7 +1122,7 @@ fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<Co
         }
     }
 
-    let rewrite = route.rewrite.as_ref().map(compile_rewrite);
+    let rewrite = route.rewrite.as_ref().and_then(|raw| compile_rewrite(&path, raw, errors));
     let timeouts = route.timeouts.as_ref().map(|rt| RouteTimeouts {
         connect: rt.connect,
         read: rt.read,
@@ -838,7 +1139,7 @@ fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<Co
             path
         )));
     }
-    let headers = compile_headers(&path, &route.inbound_headers, &route.outbound_headers, errors);
+    let headers = compile_headers(&path, route.headers.as_ref(), errors);
 
     Some(Arc::new(RoutesConfig {
         path,
@@ -910,69 +1211,263 @@ fn compile_route_backend(route: &RawPathRoute, scope: &GatewayScope, errors: &mu
     }
 }
 
-fn compile_rewrite(raw: &RawUriRewrite) -> RouteRewrites {
-    RouteRewrites {
-        replaces: raw.replaces.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        strip_prefix: raw.strip_prefix.map(|p| p.to_owned()),
-        strip_suffix: raw.strip_suffix.map(|p| p.to_owned()),
-        trailing_slash: raw.trailing_slash.and_then(|a| a.parse().ok()),
+fn compile_rewrite(path: &str, raw: &RawUriRewrite, errors: &mut Vec<CompileError>) -> Option<UriRewrite> {
+    let trailing_slash = match raw.trailing_slash.map(str::parse) {
+        Some(Ok(action)) => action,
+        Some(Err(())) => {
+            errors.push(CompileError::new(format!(
+                "route '{path}': trailing_slash '{}' must be \"ensure\", \"strip\" or \"keep\"",
+                raw.trailing_slash.unwrap_or_default()
+            )));
+            return None;
+        },
+        None => TrailingSlashAction::default(),
+    };
+
+    if let Some(template) = raw.path {
+        if !template.starts_with('/') {
+            errors.push(CompileError::new(format!(
+                "route '{path}': rewrite path '{template}' must start with '/'"
+            )));
+            return None;
+        }
+        if raw.strip_prefix.is_some() || raw.strip_suffix.is_some() || !raw.replaces.is_empty() {
+            errors.push(CompileError::new(format!(
+                "route '{path}': rewrite path replaces the whole path, it cannot be combined with strip_prefix, strip_suffix or replace"
+            )));
+            return None;
+        }
+        let template = ParamTemplate::parse(template, &RouteParams::from_pattern(path))
+            .map_err(|e| errors.push(CompileError::new(format!("route '{path}': rewrite path {e}"))))
+            .ok()?;
+        if let Err(reason) = check_target(&template.render_with("x")) {
+            errors.push(CompileError::new(format!("route '{path}': rewrite path {reason}")));
+            return None;
+        }
+        return Some(UriRewrite::Path { template, trailing_slash });
+    }
+
+    let replaces = raw.replaces.iter().map(|(from, to)| (from.to_string(), to.to_string())).collect();
+    match RewriteEngine::new(replaces, raw.strip_prefix, raw.strip_suffix, trailing_slash) {
+        Ok(engine) => Some(UriRewrite::Rules(Arc::new(engine))),
+        Err(e) => {
+            errors.push(CompileError::new(format!("route '{path}': rewrite {e}")));
+            None
+        },
     }
 }
 
-fn compile_headers(
-    route: &str,
-    inbound: &Option<RawRouteHeadersOpts<'_, RawHeadersOps<'_>>>,
-    outbound: &Option<RawRouteHeadersOpts<'_, RawHeadersRemove<'_>>>,
-    errors: &mut Vec<CompileError>,
-) -> Option<HeaderMutations> {
-    let mut header_set = |pairs: &[(&str, &str)]| -> AHashMap<HeaderName, HeaderValue> {
-        pairs
-            .iter()
-            .filter_map(
-                |(k, v)| match (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-                    (Ok(name), Ok(value)) => Some((name, value)),
-                    _ => {
-                        errors.push(CompileError::new(format!("route '{route}': invalid header '{k}: {v}'")));
-                        None
-                    },
-                },
-            )
-            .collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderStage {
+    RequestIngress,
+    RequestUpstream,
+    ResponseOrigin,
+    ResponseEgress,
+}
+
+impl HeaderStage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::RequestIngress => "request_ingress",
+            Self::RequestUpstream => "request_upstream",
+            Self::ResponseOrigin => "response_origin",
+            Self::ResponseEgress => "response_egress",
+        }
+    }
+
+    fn is_request(self) -> bool {
+        matches!(self, Self::RequestIngress | Self::RequestUpstream)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderOp {
+    Remove,
+    Set,
+    Append,
+}
+
+/// Headers whose values frame the message (RFC 9112 §6): the gateway writes them.
+const FRAMING_HEADERS: &[&str] = &["content-length", "transfer-encoding"];
+
+/// Hop-by-hop headers (RFC 9110 §7.6.1): they describe one connection, which the gateway owns.
+const HOP_BY_HOP_HEADERS: &[&str] = &["connection", "keep-alive", "proxy-connection", "te", "upgrade"];
+
+/// Headers defined with a single value, which a second line would make ambiguous or invalid.
+const SINGLE_VALUE_HEADERS: &[&str] = &[
+    "access-control-allow-credentials",
+    "access-control-allow-origin",
+    "access-control-max-age",
+    "age",
+    "authorization",
+    "content-location",
+    "content-range",
+    "content-type",
+    "cookie",
+    "date",
+    "etag",
+    "expires",
+    "from",
+    "host",
+    "if-modified-since",
+    "if-range",
+    "if-unmodified-since",
+    "last-modified",
+    "location",
+    "max-forwards",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "retry-after",
+    "server",
+    "strict-transport-security",
+    "user-agent",
+    "x-content-type-options",
+    "x-frame-options",
+];
+
+/// Why the HTTP specs rule out `op` on `name` at `stage`, if they do.
+fn header_rule_violation(stage: HeaderStage, op: HeaderOp, name: &HeaderName) -> Option<String> {
+    let name = name.as_str();
+    let request = stage.is_request();
+
+    if FRAMING_HEADERS.contains(&name) {
+        return Some(format!("'{name}' frames the message (RFC 9112 §6), the gateway writes it"));
+    }
+    if HOP_BY_HOP_HEADERS.contains(&name) && op != HeaderOp::Remove {
+        return Some(format!(
+            "'{name}' is hop-by-hop (RFC 9110 §7.6.1), it describes a connection the gateway manages: only remove applies"
+        ));
+    }
+
+    match name {
+        "host" if !request => return Some("'host' is a request header".to_owned()),
+        "host" if op == HeaderOp::Remove => return Some("a request needs its 'host' (RFC 9112 §3.2)".to_owned()),
+        "host" if op == HeaderOp::Set && stage == HeaderStage::RequestIngress => {
+            return Some("the route is resolved from 'host' before request_ingress: set it in request_upstream".to_owned());
+        },
+        "cookie" if !request => return Some("'cookie' is a request header".to_owned()),
+        "set-cookie" if request => return Some("'set-cookie' is a response header".to_owned()),
+        "set-cookie" if op == HeaderOp::Set => {
+            return Some(
+                "set would drop every cookie already set (RFC 6265 §3): append it in response_egress, after removing the ones to drop"
+                    .to_owned(),
+            );
+        },
+        _ => {},
+    }
+
+    if op == HeaderOp::Append && SINGLE_VALUE_HEADERS.contains(&name) {
+        return Some(format!(
+            "'{name}' takes a single value, a second one makes it invalid: use set"
+        ));
+    }
+    None
+}
+
+fn checked_header_name(stage: HeaderStage, op: HeaderOp, name: &str, problems: &mut Vec<String>) -> Option<HeaderName> {
+    let Ok(header) = HeaderName::from_bytes(name.as_bytes()) else {
+        problems.push(format!("invalid header name '{name}'"));
+        return None;
+    };
+    if let Some(violation) = header_rule_violation(stage, op, &header) {
+        problems.push(violation);
+        return None;
+    }
+    Some(header)
+}
+
+/// The values of a `set` or `append`; with `templated`, values naming route parameters go there.
+fn header_values(
+    stage: HeaderStage,
+    op: HeaderOp,
+    pairs: &[(&str, &str)],
+    params: &RouteParams,
+    mut templated: Option<&mut Vec<(HeaderName, ParamTemplate)>>,
+    problems: &mut Vec<String>,
+) -> Box<[(HeaderName, HeaderValue)]> {
+    let mut literal = Vec::new();
+    for (name, value) in pairs {
+        let Some(header) = checked_header_name(stage, op, name, problems) else {
+            continue;
+        };
+        let Ok(parsed) = HeaderValue::from_str(value) else {
+            problems.push(format!("invalid header value '{name}: {value}'"));
+            continue;
+        };
+        match templated.as_deref_mut() {
+            Some(templated) => match ParamTemplate::parse(value, params) {
+                Ok(template) if template.has_params() => templated.push((header, template)),
+                Ok(_) => literal.push((header, parsed)),
+                Err(e) => problems.push(format!("header '{name}': {e}")),
+            },
+            None => literal.push((header, parsed)),
+        }
+    }
+    literal.into_boxed_slice()
+}
+
+fn compile_header_stage(
+    stage: HeaderStage,
+    ops: &RawHeadersOps<'_>,
+    params: &RouteParams,
+    templates: Option<&mut HeaderTemplates>,
+    problems: &mut Vec<String>,
+) -> HeaderOps {
+    let remove = ops
+        .remove
+        .iter()
+        .filter_map(|name| checked_header_name(stage, HeaderOp::Remove, name, problems))
+        .collect();
+
+    let Some(templates) = templates else {
+        return HeaderOps {
+            remove,
+            set: header_values(stage, HeaderOp::Set, &ops.set, params, None, problems),
+            append: header_values(stage, HeaderOp::Append, &ops.append, params, None, problems),
+        };
     };
 
-    let inbound_set = inbound.as_ref().map(|h| (header_set(&h.opts.set), header_set(&h.upstream.set)));
-    let outbound_set = outbound.as_ref().map(|h| header_set(&h.opts.set));
-
-    let mut header_names = |names: &[&str]| -> Box<[HeaderName]> {
-        names
-            .iter()
-            .filter_map(|k| match HeaderName::from_bytes(k.as_bytes()) {
-                Ok(name) => Some(name),
-                Err(_) => {
-                    errors.push(CompileError::new(format!("route '{route}': invalid header name '{k}'")));
-                    None
-                },
-            })
-            .collect()
+    let mut set_templates = Vec::new();
+    let mut append_templates = Vec::new();
+    let set = header_values(stage, HeaderOp::Set, &ops.set, params, Some(&mut set_templates), problems);
+    let append = header_values(
+        stage,
+        HeaderOp::Append,
+        &ops.append,
+        params,
+        Some(&mut append_templates),
+        problems,
+    );
+    *templates = HeaderTemplates {
+        set: set_templates.into_boxed_slice(),
+        append: append_templates.into_boxed_slice(),
     };
+    HeaderOps { remove, set, append }
+}
 
-    let inbound = inbound.as_ref().zip(inbound_set).map(|(h, (client_set, to_upstream_set))| InboundHeaderMutations {
-        client_set,
-        client_remove: header_names(&h.opts.remove),
-        to_upstream_set,
-        to_upstream_remove: header_names(&h.upstream.remove),
-    });
+fn compile_headers(route: &str, raw: Option<&RawHeaderStages<'_>>, errors: &mut Vec<CompileError>) -> Option<HeaderMutations> {
+    let raw = raw?;
+    let params = RouteParams::from_pattern(route);
+    let mut templates = HeaderTemplates::default();
 
-    let outbound = outbound.as_ref().zip(outbound_set).map(|(h, client_set)| OutboundHeaderMutations {
-        from_upstream_set: AHashMap::new(),
-        from_upstream_remove: header_names(&h.upstream.remove),
-        client_set,
-        client_remove: header_names(&h.opts.remove),
-    });
+    let mut stage = |stage: HeaderStage, ops: &RawHeadersOps<'_>, templates: Option<&mut HeaderTemplates>| {
+        let mut problems = Vec::new();
+        let compiled = compile_header_stage(stage, ops, &params, templates, &mut problems);
+        errors.extend(
+            problems
+                .into_iter()
+                .map(|problem| CompileError::new(format!("route '{route}': headers.{}: {problem}", stage.name()))),
+        );
+        compiled
+    };
 
     let mutations = HeaderMutations {
-        inbound: inbound.unwrap_or_default(),
-        outbound: outbound.unwrap_or_default(),
+        request_ingress: stage(HeaderStage::RequestIngress, &raw.request_ingress, None),
+        request_upstream: stage(HeaderStage::RequestUpstream, &raw.request_upstream, Some(&mut templates)),
+        response_origin: stage(HeaderStage::ResponseOrigin, &raw.response_origin, None),
+        response_egress: stage(HeaderStage::ResponseEgress, &raw.response_egress, None),
+        request_upstream_templates: templates,
     };
 
     (!mutations.is_empty()).then_some(mutations)
@@ -1056,13 +1551,21 @@ fn resolve_cors(action: &RawRouteAction<RawCorsConfig>, scope: &GatewayScope) ->
 
 /// Stable identity of a limiter policy instance. It only changes when the policy itself
 /// changes, so a reload keeps the counters of untouched policies.
+/// Identity of a limiter policy instance: the same on every replica and every build for the
+/// same origin and settings, so counters can be shared between replicas.
 fn limiter_scope(origin: &str, cfg: &LimiterConfig) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use sha2::{Digest, Sha256};
 
-    let mut hasher = std::hash::DefaultHasher::new();
-    origin.hash(&mut hasher);
-    format!("{:?}|{}|{:?}|{:?}", cfg.rate, cfg.burst, cfg.algorithm, cfg.identifier).hash(&mut hasher);
-    hasher.finish()
+    let settings = format!(
+        "{origin}|{}|{}|{}|{:?}|{:?}",
+        cfg.rate.requests,
+        cfg.rate.per.as_millis(),
+        cfg.burst,
+        cfg.algorithm,
+        cfg.identifier
+    );
+    let digest = Sha256::digest(settings.as_bytes());
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
 }
 
 fn resolve_limiter(
@@ -1104,6 +1607,11 @@ fn compile_exclude_patterns(patterns: &[&str], context: &str) -> Result<PathMatc
     Ok(PathMatcherSet::from_patterns(&compiled))
 }
 
+/// Bytes of an HMAC key: base64 unless the key names another format.
+fn secret_key_bytes(key: &RawSecretValue) -> Result<Vec<u8>, String> {
+    key.bytes(SecretFormat::Base64)
+}
+
 fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
     let issuer = raw.issuer.ok_or_else(|| "auth: issuer is required".to_string())?;
     let audience = raw.audience.ok_or_else(|| "auth: audience is required".to_string())?;
@@ -1114,7 +1622,10 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
 
     let (auth_mode, key_cache_ttl) = match raw.mode.as_ref() {
         Some(RawAuthMode::Jwks { uri, algorithms, ttl }) => {
-            let algs = algorithms.iter().filter_map(|a| Algorithm::from_str(a).ok()).collect::<Vec<_>>();
+            let algs = algorithms
+                .iter()
+                .map(|a| Algorithm::from_str(a).map_err(|_| format!("auth: unknown algorithm \"{a}\"")))
+                .collect::<Result<Vec<_>, _>>()?;
             let uri = uri.as_deref().map(str::to_owned).unwrap_or_else(|| format!("{}/.well-known/jwks.json", issuer));
 
             (AuthMode::new_jwks(uri, algs.into_boxed_slice()), *ttl)
@@ -1128,19 +1639,7 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
             (AuthMode::new_oidc(url), *ttl)
         },
         Some(RawAuthMode::Static { secret_key, alg }) => {
-            let key_bytes = match secret_key {
-                RawSecretKey::Env(env) => {
-                    let value = env.get_value().ok_or_else(|| format!("environment variable '{}' is not set", env.0))?;
-
-                    URL_SAFE_NO_PAD
-                        .decode(value)
-                        .map_err(|e| format!("invalid base64 in environment variable '{}': {e}", env.0))?
-                },
-
-                RawSecretKey::Base64(value) => {
-                    URL_SAFE_NO_PAD.decode(value).map_err(|e| format!("invalid base64 secret key: {e}"))?
-                },
-            };
+            let key_bytes = secret_key_bytes(secret_key)?;
 
             let alg = HmacAlg::from_str(alg).map_err(|_| format!("unsupported HMAC algorithm: {alg}"))?;
 
@@ -1164,6 +1663,8 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
         }
         if let Some(endpoint) = raw.refresh.as_ref().and_then(|r| r.endpoint) {
             oauth_client = oauth_client.with_token_endpoint(endpoint);
+        } else if !matches!(raw.mode, None | Some(RawAuthMode::Oidc { .. })) {
+            oauth_client = oauth_client.with_discovery_url(format!("{issuer}/.well-known/openid-configuration"));
         }
         if refresh_enabled {
             oauth_client = oauth_client.enable_refresh_flow();
@@ -1178,13 +1679,15 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
         .refresh
         .as_ref()
         .and_then(|r| r.inject.as_ref())
-        .map(|i| i.access_token.iter().map(compile_inject_target).collect())
+        .map(|i| i.access_token.iter().map(compile_inject_target).collect::<Result<_, _>>())
+        .transpose()?
         .unwrap_or_default();
     let inject_refresh_token_into: Box<[crate::middlewares::auth::TokenDestination]> = raw
         .refresh
         .as_ref()
         .and_then(|r| r.inject.as_ref())
-        .map(|i| i.refresh_token.iter().map(compile_inject_target).collect())
+        .map(|i| i.refresh_token.iter().map(compile_inject_target).collect::<Result<_, _>>())
+        .transpose()?
         .unwrap_or_default();
 
     // Compile refresh sources
@@ -1309,6 +1812,10 @@ fn build_limiter_from_raw(raw: &RawLimiterConfig) -> Result<LimiterConfig, Strin
     if !raw.exclude_paths.is_empty() {
         cfg.skip_patterns = Some(compile_exclude_patterns(&raw.exclude_paths, "limiter")?);
     }
+    if let Some(seed) = raw.key_seed.as_ref() {
+        let seed = seed.bytes(SecretFormat::Utf8).map_err(|e| format!("limiter: key_seed: {e}"))?;
+        cfg.key_hasher = crate::middlewares::limiter::KeyHasher::shared(&seed);
+    }
 
     Ok(cfg)
 }
@@ -1327,7 +1834,10 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
     if let Some(ref mode) = overrides.mode {
         cfg.client.auth_mode = match mode {
             RawAuthMode::Jwks { uri, algorithms, ttl } => {
-                let algs = algorithms.iter().filter_map(|a| Algorithm::from_str(a).ok()).collect::<Vec<_>>();
+                let algs = algorithms
+                    .iter()
+                    .map(|a| Algorithm::from_str(a).map_err(|_| format!("auth: unknown algorithm \"{a}\"")))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let uri_str = uri.as_deref().unwrap_or("");
                 cfg.client.key_cache_ttl = *ttl;
                 AuthMode::new_jwks(uri_str.to_string(), algs.into_boxed_slice())
@@ -1338,17 +1848,9 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
                 AuthMode::new_oidc(url.to_owned())
             },
             RawAuthMode::Static { secret_key, alg } => {
-                let key_bytes = match secret_key {
-                    RawSecretKey::Env(env) => {
-                        let value = env.get_value().unwrap();
+                let key_bytes = secret_key_bytes(secret_key)?;
 
-                        URL_SAFE_NO_PAD.decode(value).unwrap()
-                    },
-
-                    RawSecretKey::Base64(value) => URL_SAFE_NO_PAD.decode(value).unwrap(),
-                };
-
-                let alg = HmacAlg::from_str(alg).unwrap_or_default();
+                let alg = HmacAlg::from_str(alg).map_err(|_| format!("unsupported HMAC algorithm: {alg}"))?;
 
                 AuthMode::new_static(&key_bytes, alg)
             },
@@ -1360,8 +1862,8 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
     if let Some(ref refresh) = overrides.refresh {
         cfg.refresh_sources = refresh.sources.as_ref().map(compile_token_source).transpose()?;
         if let Some(ref inject) = refresh.inject {
-            cfg.inject_access_token_into = inject.access_token.iter().map(compile_inject_target).collect();
-            cfg.inject_refresh_token_into = inject.refresh_token.iter().map(compile_inject_target).collect();
+            cfg.inject_access_token_into = inject.access_token.iter().map(compile_inject_target).collect::<Result<_, _>>()?;
+            cfg.inject_refresh_token_into = inject.refresh_token.iter().map(compile_inject_target).collect::<Result<_, _>>()?;
         }
     }
     if !overrides.exclude_paths.is_empty() {
@@ -1387,14 +1889,43 @@ fn compile_token_source(raw: &RawTokenSource) -> Result<TokenSource, String> {
     })
 }
 
-fn compile_inject_target(raw: &RawInjectTarget) -> crate::middlewares::auth::TokenDestination {
+fn compile_inject_target(raw: &RawInjectTarget) -> Result<crate::middlewares::auth::TokenDestination, String> {
+    use crate::middlewares::auth::TokenDestination;
+    use ophan_net::http::cookies::SameSite;
+
     match raw {
-        RawInjectTarget::Header { name } => crate::middlewares::auth::TokenDestination::Header {
-            name: HeaderName::from_bytes(name.as_bytes()).unwrap_or(header::AUTHORIZATION),
-        },
-        RawInjectTarget::Cookie(cookie) => crate::middlewares::auth::TokenDestination::Cookie {
-            name: cookie.name.to_string(),
-            path: cookie.path.unwrap_or("/").to_string(),
+        RawInjectTarget::Header { name } => HeaderName::from_bytes(name.as_bytes())
+            .map(|name| TokenDestination::Header { name })
+            .map_err(|_| format!("inject: invalid header name '{name}'")),
+        RawInjectTarget::Cookie(cookie) => {
+            if cookie.name.is_empty() {
+                return Err("inject: cookie needs a name".to_string());
+            }
+            let same_site = match cookie.same_site.map(str::to_ascii_lowercase).as_deref() {
+                None | Some("strict") => SameSite::Strict,
+                Some("lax") => SameSite::Lax,
+                Some("none") => SameSite::None,
+                Some(_) => {
+                    return Err(format!(
+                        "inject: cookie '{}': same_site must be \"Strict\", \"Lax\" or \"None\"",
+                        cookie.name
+                    ));
+                },
+            };
+            let secure = cookie.secure.unwrap_or(true);
+            if same_site == SameSite::None && !secure {
+                return Err(format!(
+                    "inject: cookie '{}': same_site = \"None\" requires secure = true",
+                    cookie.name
+                ));
+            }
+            Ok(TokenDestination::Cookie {
+                name: cookie.name.to_string(),
+                path: cookie.path.unwrap_or("/").to_string(),
+                secure,
+                http_only: cookie.http_only.unwrap_or(true),
+                same_site,
+            })
         },
     }
 }
@@ -1500,13 +2031,13 @@ fn merge_limiter_override(cfg: &mut LimiterConfig, overrides: &RawLimiterConfig)
         cfg.burst = v;
     }
     if let Some(v) = overrides.strategy {
-        cfg.algorithm = RateLimitAlgorithm::try_from(v).unwrap_or_default();
+        cfg.algorithm = RateLimitAlgorithm::from_str(v).map_err(|e| e.to_string())?;
     }
     if let Some(v) = overrides.identifier {
-        cfg.identifier = match v {
-            "ip" => LimiterIdentifier::Ip,
-            other => LimiterIdentifier::Header(other.to_string()),
-        };
+        cfg.identifier = LimiterIdentifier::from_str(v).map_err(|e| e.to_string())?;
+    }
+    if overrides.key_seed.is_some() {
+        return Err("limiter: key_seed is set on the policy, not on a route".into());
     }
     if !overrides.exclude_paths.is_empty() {
         cfg.skip_patterns = Some(compile_exclude_patterns(&overrides.exclude_paths, "limiter override")?);
@@ -1753,11 +2284,19 @@ fn compile_required_header(name: &str, raw: &RawRequiredHeader, errors: &mut Vec
         },
     };
 
-    let value = match raw.value.map(HeaderValue::from_str) {
-        Some(Ok(value)) if !value.is_empty() => Some(value),
-        Some(_) => {
+    let value = match raw.value.as_ref().map(RawSecretValue::resolve) {
+        Some(Ok(value)) => match HeaderValue::from_str(&value) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                errors.push(CompileError::new(format!(
+                    "listener '{name}': trusted_proxies.require_header value must be a valid header value"
+                )));
+                None
+            },
+        },
+        Some(Err(e)) => {
             errors.push(CompileError::new(format!(
-                "listener '{name}': trusted_proxies.require_header value must be a non-empty, valid header value"
+                "listener '{name}': trusted_proxies.require_header value: {e}"
             )));
             None
         },
@@ -1974,7 +2513,7 @@ mod tests {
         assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
 
         let context = crate::state::AppContext::build(&gateway.unwrap(), None).unwrap();
-        let matched = context.router.match_route(None, &http::Method::GET, "/x").unwrap();
+        let matched = context.router.match_route(Some("localhost"), &http::Method::GET, "/x").unwrap();
         assert_eq!(
             matched.value.helmet_policy,
             Some(HelmetConfig::new(HelmetTarget::Api, HelmetLevel::Strict))
@@ -2034,6 +2573,48 @@ mod tests {
     }
 
     #[test]
+    fn limiter_key_seed_and_route_overrides() {
+        let raw = crate::config::dsl::parser::parse_raw_gateway(
+            r#"policy limiter "shared" { rate = 10/s key_seed = "cluster-secret" }
+            policy limiter "local" { rate = 10/s }"#,
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        let limiters = build_limiter_map(&raw, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let shared = &limiters["shared"].key_hasher;
+        assert!(matches!(shared, crate::middlewares::limiter::KeyHasher::Shared(_)));
+        assert_eq!(
+            shared.hash(b"user"),
+            crate::middlewares::limiter::KeyHasher::shared(b"cluster-secret").hash(b"user")
+        );
+        assert!(matches!(
+            limiters["local"].key_hasher,
+            crate::middlewares::limiter::KeyHasher::Process
+        ));
+        assert_eq!(
+            limiters["shared"].scope,
+            build_limiter_map(&raw, &mut errors)["shared"].scope,
+            "the scope does not depend on the process"
+        );
+
+        let (gateway, errors) = gateway_from(
+            r#"path "/t" { backend = upstream("api") policies { limiter extends "default" { identifier = "token:sub" } } }"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let limiter = route(gateway.as_ref().unwrap(), "/t").limiter.clone().unwrap();
+        assert!(matches!(&limiter.identifier, crate::middlewares::limiter::LimiterIdentifier::Token(path) if path == "sub"));
+
+        for body in [
+            r#"policies { limiter extends "default" { strategy = "leaky" } }"#,
+            r#"policies { limiter extends "default" { key_seed = "x" } }"#,
+        ] {
+            let (_, errors) = gateway_from(&format!(r#"path "/x" {{ backend = upstream("api") {body} }}"#));
+            assert!(!fatal(&errors).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
     fn same_path_with_other_methods_is_allowed() {
         let (gateway, errors) = gateway_from(
             r#"host ["example.com"] {
@@ -2075,6 +2656,89 @@ mod tests {
     }
 
     #[test]
+    fn routes_without_hosts_serve_the_local_names() {
+        let (gateway, errors) = gateway_from(r#"route "/x" { backend = upstream("api") }"#);
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let context = crate::state::AppContext::build(&gateway.unwrap(), None).unwrap();
+
+        for host in ["localhost:8080", "app.localhost", "127.0.0.1", "::1"] {
+            assert!(
+                context.router.match_route(Some(host), &http::Method::GET, "/x").is_ok(),
+                "{host}"
+            );
+        }
+        for host in ["api.example.com", "10.0.0.7"] {
+            assert!(
+                context.router.match_route(Some(host), &http::Method::GET, "/x").is_err(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_host_is_explicit() {
+        let (gateway, errors) = gateway_from(
+            r#"route "/x" { hosts = ["*"] backend = upstream("api") }
+            route "/x" { hosts = ["api.example.com"] backend = upstream("api") }"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let context = crate::state::AppContext::build(&gateway.unwrap(), None).unwrap();
+
+        for host in ["api.example.com", "10.0.0.7:8080", "svc.ns.svc.cluster.local", "localhost"] {
+            assert!(
+                context.router.match_route(Some(host), &http::Method::GET, "/x").is_ok(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_routes_conflict_with_routes_for_local_names() {
+        let (_, errors) = gateway_from(
+            r#"route "/x" { backend = upstream("api") }
+            route "/x" { hosts = ["localhost"] backend = upstream("api") }"#,
+        );
+        assert!(
+            fatal(&errors).iter().any(|e| e.contains("on host 'localhost'")),
+            "{:?}",
+            fatal(&errors)
+        );
+    }
+
+    #[test]
+    fn hosts_are_validated() {
+        for host in ["*", "api.example.com", "*.example.com", "example.com.", "10.0.0.7", "::1", "my_host"] {
+            let (_, errors) = gateway_from(&format!(r#"route "/x" {{ hosts = ["{host}"] backend = upstream("api") }}"#));
+            assert!(fatal(&errors).is_empty(), "{host}: {:?}", fatal(&errors));
+        }
+
+        for (host, message) in [
+            ("localhost:8080", "without the port"),
+            ("[::1]", "without brackets"),
+            ("foo.*", "is not valid"),
+            ("*foo.com", "is not valid"),
+            ("*.", "is not valid"),
+            ("a b.com", "is not valid"),
+            ("-a.com", "is not valid"),
+            ("**", "is not valid"),
+        ] {
+            let (_, errors) = gateway_from(&format!(r#"route "/x" {{ hosts = ["{host}"] backend = upstream("api") }}"#));
+            assert!(
+                fatal(&errors).iter().any(|e| e.contains(message)),
+                "{host}: {:?}",
+                fatal(&errors)
+            );
+        }
+
+        let (_, errors) = gateway_from(r#"host ["api.example.com:443"] { backend = upstream("api") }"#);
+        assert!(
+            fatal(&errors).iter().any(|e| e.contains("without the port")),
+            "{:?}",
+            fatal(&errors)
+        );
+    }
+
+    #[test]
     fn route_and_host_blocks_cannot_declare_the_same_path() {
         let (_, errors) = gateway_from(
             r#"route "/users" { hosts = ["example.com"] methods = ["GET"] backend = upstream("api") }
@@ -2110,8 +2774,8 @@ mod tests {
     #[test]
     fn headers_are_merged_by_name() {
         let source = r#"routes { host ["example.com"] {
-            inbound_headers { set = { X-A = "host", X-B = "host" } remove = ["X-C", "X-D"] }
-            match "/users" { inbound_headers { set = { x-b = "match", X-C = "match" } } }
+            headers { request_upstream { set = { X-A = "host", X-B = "host" } remove = ["X-C", "X-D"] } }
+            match "/users" { headers { request_upstream { set = { x-b = "match", X-C = "match" } } } }
         } }"#;
         let raw = crate::config::dsl::parser::parse_raw_gateway(source).unwrap();
         let RawRoute::Host(host) = &raw.routes[0] else {
@@ -2119,9 +2783,30 @@ mod tests {
         };
 
         let routes = host.expand().unwrap();
-        let headers = &routes[0].inbound_headers.as_ref().unwrap().opts;
+        let headers = &routes[0].headers.as_ref().unwrap().request_upstream;
         assert_eq!(headers.set, vec![("X-A", "host"), ("x-b", "match"), ("X-C", "match")]);
         assert_eq!(headers.remove, vec!["X-D"], "a header the match sets is not removed");
+    }
+
+    #[test]
+    fn nested_levels_keep_inherited_appends() {
+        let source = r#"routes { host ["example.com"] {
+            headers { response_egress { append = { Vary = "Origin", X-A = "host" } } }
+            match "/users" { headers { response_egress { append = { Vary = "Accept" } set = { X-A = "match" } } } }
+        } }"#;
+        let raw = crate::config::dsl::parser::parse_raw_gateway(source).unwrap();
+        let RawRoute::Host(host) = &raw.routes[0] else {
+            panic!("expected a host block");
+        };
+
+        let routes = host.expand().unwrap();
+        let headers = &routes[0].headers.as_ref().unwrap().response_egress;
+        assert_eq!(headers.append, vec![("Vary", "Origin"), ("Vary", "Accept")]);
+        assert_eq!(
+            headers.set,
+            vec![("X-A", "match")],
+            "a header the match sets drops the inherited append"
+        );
     }
 
     #[test]
@@ -2273,7 +2958,7 @@ mod tests {
         let (_, errors) = listener_from(
             r#"listener "l" { address = "0.0.0.0:8080" trusted_proxies { allowed_ips = ["10.0.0.0/8"] require_header { name = "X-Origin-Secret" value = "" } } }"#,
         );
-        assert!(fatal(&errors).iter().any(|e| e.contains("non-empty")));
+        assert!(fatal(&errors).iter().any(|e| e.contains("require_header value: the inline value is empty")));
     }
 
     #[test]
@@ -2653,47 +3338,423 @@ mod tests {
         assert!(fatal(&errors).iter().any(|e| e.contains("cannot be combined")));
     }
 
-    #[test]
-    fn metrics_defaults_path_and_accepts_tcp() {
+    fn master_from(body: &str) -> (MasterConfig, Vec<CompileError>) {
+        let source = format!("master \"m\" {{ {body} }}");
+        let raw = parse_raw_master(&source).expect("valid syntax");
         let mut errors = Vec::new();
-        let raw = RawMetrics { listen: Some("127.0.0.1:9100"), path: None };
+        let master = compile_master(&raw, &mut errors);
+        (master, errors)
+    }
 
-        let cfg = compile_metrics(&raw, &mut errors).unwrap();
+    #[test]
+    fn max_open_files() {
+        let (master, errors) = master_from("");
+        assert!(
+            errors.is_empty() && master.max_open_files.is_none(),
+            "raised to the hard limit by default"
+        );
 
-        assert!(errors.is_empty());
-        assert_eq!(cfg.listen, ListenerAddress::Tcp("127.0.0.1:9100".parse().unwrap()));
-        assert_eq!(cfg.path, "/metrics");
+        let (master, errors) = master_from("max_open_files = 65536");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(master.max_open_files, Some(65536));
+
+        let (master, errors) = master_from("max_open_files = 10");
+        assert!(errors.iter().any(|e| e.to_string().contains("at least 64")), "{errors:?}");
+        assert!(master.max_open_files.is_none());
+    }
+
+    fn write_temp_master(content: &str) -> tempfile::NamedTempFile {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file
+    }
+
+    #[test]
+    fn config_pid_is_read_from_the_master_file() {
+        let file = write_temp_master(
+            r#"master "ophan-01" {
+    workers = "auto"
+    pid = "/srv/ophan/run/ophan.pid"
+    logging { output = "/var/log/ophan/error.log" }
+    includes = "/etc/ophan/gateways/*.conf"
+}
+"#,
+        );
+        assert_eq!(get_config_pid(file.path()), Some(PathBuf::from("/srv/ophan/run/ophan.pid")));
+    }
+
+    #[test]
+    fn config_pid_is_none_when_missing_or_blank() {
+        let file = write_temp_master(r#"master "m" { includes = "gateways/*.conf" }"#);
+        assert_eq!(get_config_pid(file.path()), None);
+
+        let file = write_temp_master(r#"master "m" { pid = "  " }"#);
+        assert_eq!(get_config_pid(file.path()), None);
+
+        assert_eq!(get_config_pid(Path::new("/nonexistent/master.conf")), None);
+    }
+
+    #[test]
+    fn master_defaults_suit_containers() {
+        let (master, errors) = master_from("");
+        assert!(fatal(&errors).is_empty());
+        assert_eq!(master.user, None);
+        assert_eq!(master.pid, None);
+        assert_eq!(master.log, LogConfig::default());
+        assert_eq!(master.log.output, LogOutput::Stderr);
+        assert_eq!(master.admin, None);
+        assert_eq!(master.shutdown, ShutdownConfig::default());
+        assert_eq!(master.reload.watch, None);
+        assert!(!master.tracing.propagation.is_enabled());
+    }
+
+    #[test]
+    fn master_log_block() {
+        let (master, errors) =
+            master_from(r#"logging { format = "json"  level = "debug"  output = "/var/log/ophan/error.log"  access_log { } }"#);
+        assert!(fatal(&errors).is_empty());
+        assert_eq!(master.log.format, LogFormat::Json);
+        assert_eq!(master.log.level, LogLevel::Debug);
+        assert_eq!(master.log.output, LogOutput::File("/var/log/ophan/error.log".into()));
+        assert_eq!(master.log.access_log, Some(LogOutput::Stdout));
+
+        let (master, _) = master_from(r#"logging { access_log { enabled = false  output = "stderr" } }"#);
+        assert_eq!(master.log.access_log, None);
+    }
+
+    #[test]
+    fn master_log_rejects_unknown_values() {
+        let (_, errors) = master_from(r#"logging { format = "xml"  level = "loud"  output = "" }"#);
+        let fatal = fatal(&errors);
+        assert_eq!(fatal.len(), 3, "{fatal:?}");
+    }
+
+    #[test]
+    fn admin_defaults_paths_and_accepts_tcp() {
+        let (master, errors) = master_from(r#"admin { listen = "0.0.0.0:9090" }"#);
+        assert!(fatal(&errors).is_empty());
+
+        let admin = master.admin.unwrap();
+        assert_eq!(admin.listen, ListenerAddress::Tcp("0.0.0.0:9090".parse().unwrap()));
+        assert_eq!(admin.metrics.as_deref(), Some("/metrics"));
+        assert_eq!(admin.health.as_deref(), Some("/"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn metrics_accepts_unix_socket() {
-        let mut errors = Vec::new();
-        let raw = RawMetrics {
-            listen: Some("unix:/run/ophan/metrics.sock"),
-            path: Some("/m"),
-        };
+    fn admin_accepts_unix_socket_and_custom_paths() {
+        let (master, errors) =
+            master_from(r#"admin { listen = "unix:/run/ophan/admin.sock"  metrics = "/m"  health = "/probes/" }"#);
+        assert!(fatal(&errors).is_empty());
 
-        let cfg = compile_metrics(&raw, &mut errors).unwrap();
-
-        assert_eq!(cfg.listen, ListenerAddress::Uds("/run/ophan/metrics.sock".into()));
-        assert_eq!(cfg.path, "/m");
+        let admin = master.admin.unwrap();
+        assert_eq!(admin.listen, ListenerAddress::Uds("/run/ophan/admin.sock".into()));
+        assert_eq!(admin.metrics.as_deref(), Some("/m"));
+        assert_eq!(admin.health.as_deref(), Some("/probes"));
     }
 
     #[test]
-    fn metrics_rejects_missing_listen_and_bad_path() {
-        let mut errors = Vec::new();
+    fn admin_rejects_missing_listen_bad_paths_and_overlaps() {
+        for body in [
+            r#"admin { }"#,
+            r#"admin { listen = "example.com:9090" }"#,
+            r#"admin { listen = "127.0.0.1:9090"  metrics = "metrics" }"#,
+            r#"admin { listen = "127.0.0.1:9090"  health = "/he alth" }"#,
+            r#"admin { listen = "127.0.0.1:9090"  metrics = "/readyz" }"#,
+            r#"admin { listen = "127.0.0.1:9090"  metrics = "/probes/livez"  health = "/probes" }"#,
+        ] {
+            let (_, errors) = master_from(body);
+            assert!(!fatal(&errors).is_empty(), "{body}");
+        }
 
-        assert!(compile_metrics(&RawMetrics { listen: None, path: None }, &mut errors).is_none());
-        assert!(
-            compile_metrics(
-                &RawMetrics { listen: Some("127.0.0.1:9100"), path: Some("metrics") },
-                &mut errors
-            )
-            .is_none()
+        let (master, errors) = master_from(r#"admin { listen = "127.0.0.1:9090"  metrics = false  health = false }"#);
+        assert!(fatal(&errors).is_empty());
+        assert!(errors.iter().any(|e| e.warning && e.message.contains("serves nothing")));
+        assert_eq!(master.admin.unwrap().metrics, None);
+    }
+
+    #[test]
+    fn shutdown_and_reload() {
+        let (master, _) = master_from(r#"shutdown { drain_delay = "5s" }  reload { watch = "10s" }"#);
+        assert_eq!(master.shutdown.drain_delay, Duration::from_secs(5));
+        assert_eq!(master.shutdown.timeout, ShutdownConfig::default().timeout);
+        assert_eq!(master.reload.watch, Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn tracing_propagation_and_otlp() {
+        let (master, errors) = master_from("tracing { }");
+        assert!(fatal(&errors).is_empty());
+        assert_eq!(master.tracing.propagation, TracePropagation { w3c: true, b3: false });
+        assert_eq!(master.tracing.otlp, None);
+
+        let (master, errors) =
+            master_from(r#"tracing { propagate = ["w3c", "b3"]  otlp { endpoint = "http://otel:4318"  sample = 0.1 } }"#);
+        assert!(fatal(&errors).is_empty());
+        assert_eq!(master.tracing.propagation, TracePropagation { w3c: true, b3: true });
+        assert_eq!(
+            master.tracing.otlp,
+            Some(OtlpConfig { endpoint: "http://otel:4318".into(), sample: 0.1 })
         );
-        assert!(compile_metrics(&RawMetrics { listen: Some("example.com:9100"), path: None }, &mut errors).is_none());
-        assert_eq!(errors.len(), 3);
+    }
+
+    #[test]
+    fn tracing_rejects_bad_settings() {
+        for body in [
+            r#"tracing { propagate = ["jaeger"] }"#,
+            r#"tracing { otlp { } }"#,
+            r#"tracing { otlp { endpoint = "otel:4318" } }"#,
+            r#"tracing { otlp { endpoint = "http://otel:4318"  sample = 2 } }"#,
+            r#"tracing { propagate = ["b3"]  otlp { endpoint = "http://otel:4318" } }"#,
+        ] {
+            let (_, errors) = master_from(body);
+            assert!(!fatal(&errors).is_empty(), "{body}");
+        }
+    }
+
+    #[cfg(not(feature = "upgrade"))]
+    #[test]
+    fn pid_is_ignored_without_upgrade() {
+        let (master, errors) = master_from(r#"pid = "/run/ophan.pid""#);
+        assert!(fatal(&errors).is_empty());
+        assert!(errors.iter().any(|e| e.warning && e.message.contains("'pid' is ignored")));
+        assert_eq!(master.pid.as_deref(), Some("/run/ophan.pid"));
+    }
+
+    fn upstream_from(body: &str) -> (Option<Arc<UpstreamConfig>>, Vec<CompileError>) {
+        let source = format!("upstreams {{ upstream \"api\" {{ {body} }} }}");
+        let raw = crate::config::dsl::parser::parse_raw_gateway(&source).expect("valid syntax");
+        let mut errors = Vec::new();
+        let upstream = compile_upstream(0, &raw.upstreams[0], &mut errors);
+        (upstream, errors)
+    }
+
+    #[test]
+    fn circuit_breaker() {
+        let (upstream, errors) = upstream_from(
+            r#"static_servers = ["127.0.0.1:8080"]
+               circuit_breaker {
+                   consecutive_failures = 3
+                   failure_statuses     = [500, 503]
+                   ejection_time        = "10s"
+                   max_ejection_percent = 30
+                   max_requests         = 100
+               }"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let breaker = upstream.unwrap().circuit_breaker.clone().unwrap();
+        assert_eq!(breaker.consecutive_failures, 3);
+        assert_eq!(&*breaker.failure_statuses, [500, 503]);
+        assert_eq!(breaker.ejection_time, Duration::from_secs(10));
+        assert_eq!(breaker.max_ejection_time, Duration::from_secs(300));
+        assert_eq!(breaker.max_ejection_percent, 30);
+        assert_eq!(breaker.max_requests, Some(100));
+
+        let (upstream, _) = upstream_from(r#"static_servers = ["127.0.0.1:8080"]  circuit_breaker { }"#);
+        assert_eq!(upstream.unwrap().circuit_breaker, Some(CircuitBreakerConfig::default()));
+
+        let (upstream, _) = upstream_from(r#"static_servers = ["127.0.0.1:8080"]  circuit_breaker { ejection_time = "10m" }"#);
+        assert_eq!(
+            upstream.unwrap().circuit_breaker.as_ref().unwrap().max_ejection_time,
+            Duration::from_secs(600)
+        );
+
+        for body in [
+            "consecutive_failures = 0",
+            "failure_statuses = [200]",
+            r#"ejection_time = "0s""#,
+            r#"ejection_time = "1m"  max_ejection_time = "30s""#,
+            "max_ejection_percent = 101",
+            "max_requests = 0",
+        ] {
+            let (_, errors) = upstream_from(&format!(
+                r#"static_servers = ["127.0.0.1:8080"]  circuit_breaker {{ {body} }}"#
+            ));
+            assert!(
+                fatal(&errors).iter().any(|e| e.contains("circuit_breaker")),
+                "{body}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_discovery() {
+        let (upstream, errors) = upstream_from(r#"discovery { driver = "dns"  dns = "API.default.svc.cluster.local:8080" }"#);
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+
+        let discovery = upstream.unwrap().discovery.clone().unwrap();
+        assert_eq!(
+            discovery.driver,
+            DiscoveryDriver::Dns {
+                host: "api.default.svc.cluster.local".into(),
+                port: 8080,
+                nameserver: None
+            }
+        );
+        assert_eq!(discovery.refresh_interval, DiscoveryConfig::DEFAULT_REFRESH_INTERVAL);
+    }
+
+    #[test]
+    fn discovery_rejects_bad_settings() {
+        for body in [
+            r#"discovery { dns = "api:8080" }"#,
+            r#"discovery { driver = "dns" }"#,
+            r#"discovery { driver = "dns"  dns = "api" }"#,
+            r#"discovery { driver = "dns"  dns = "api:0" }"#,
+            r#"discovery { driver = "dns"  dns = "bad name:80" }"#,
+            r#"discovery { driver = "dns"  dns = "api:8080"  refresh_interval = "500ms" }"#,
+            r#"discovery { driver = "kubernetes" }"#,
+            r#"discovery { driver = "zookeeper" }"#,
+            r#"static_servers = ["127.0.0.1:80"]  discovery { driver = "dns"  dns = "api:8080" }"#,
+            "",
+        ] {
+            let (_, errors) = upstream_from(body);
+            assert!(!fatal(&errors).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn weighted_servers() {
+        let (upstream, errors) = upstream_from(
+            r#"load_balance = "weighted_round_robin"
+               static_servers = ["127.0.0.1:8080", { endpoint = "127.0.0.1:8081", weight = 3 }]"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let upstream = upstream.unwrap();
+        assert_eq!(
+            upstream.balance_strategy,
+            crate::balancer::BalanceStrategy::WeightedRoundRobin
+        );
+        assert_eq!(upstream.servers.iter().map(|s| s.weight).collect::<Vec<_>>(), [1, 3]);
+
+        let (_, errors) = upstream_from(r#"static_servers = [{ endpoint = "127.0.0.1:8081", weight = 0 }]"#);
+        assert!(fatal(&errors).iter().any(|e| e.contains("weight must be at least 1")));
+    }
+
+    #[test]
+    fn rewrites_are_checked() {
+        let (gateway, errors) = gateway_from(
+            r#"path "/v1/*" { backend = upstream("api") rewrite { replace { "/v1/*" = "/v2/$1" }  trailing_slash "strip" } }"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let rewrite = route(gateway.as_ref().unwrap(), "/v1/*").rewrite.as_ref().unwrap();
+        let uri: http::Uri = "/v1/users/".parse().unwrap();
+        let rewritten = rewrite.rewrite_uri(&uri, uri.path(), &Default::default()).unwrap().unwrap();
+        assert_eq!(rewritten.path(), "/v2/users", "trailing_slash \"strip\" applies");
+
+        for body in [
+            r#"rewrite { trailing_slash "sometimes" }"#,
+            r#"rewrite { replace { "/a" = "/b/$1" } }"#,
+            r#"rewrite { replace { "^/(a" = "/b" } }"#,
+            r#"rewrite { replace { "/a" = "/b c" } }"#,
+            r#"rewrite { replace { "/a/*" = "/b/$1#x" } }"#,
+        ] {
+            let (_, errors) = gateway_from(&format!(r#"path "/x" {{ backend = upstream("api") {body} }}"#));
+            assert!(
+                fatal(&errors).iter().any(|e| e.starts_with("route '/x'")),
+                "{body}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_rules_follow_the_http_specs() {
+        let rejected = [
+            (
+                r#"request_upstream { set = { "Content-Length" = "10" } }"#,
+                "frames the message",
+            ),
+            (r#"response_egress { remove = ["Transfer-Encoding"] }"#, "frames the message"),
+            (r#"request_upstream { append = { "Connection" = "close" } }"#, "hop-by-hop"),
+            (r#"response_egress { set = { "Upgrade" = "h2c" } }"#, "hop-by-hop"),
+            (r#"request_upstream { set = { "TE" = "trailers" } }"#, "hop-by-hop"),
+            (r#"request_upstream { append = { "Host" = "b.example" } }"#, "single value"),
+            (
+                r#"request_ingress { set = { "Host" = "b.example" } }"#,
+                "set it in request_upstream",
+            ),
+            (r#"request_upstream { remove = ["Host"] }"#, "needs its 'host'"),
+            (
+                r#"response_egress { set = { "Host" = "b.example" } }"#,
+                "'host' is a request header",
+            ),
+            (r#"response_origin { remove = ["Cookie"] }"#, "'cookie' is a request header"),
+            (
+                r#"request_upstream { append = { "Set-Cookie" = "a=1" } }"#,
+                "'set-cookie' is a response header",
+            ),
+            (
+                r#"response_egress { set = { "Set-Cookie" = "a=1" } }"#,
+                "would drop every cookie",
+            ),
+            (
+                r#"response_egress { append = { "Content-Type" = "text/plain" } }"#,
+                "single value",
+            ),
+            (
+                r#"request_upstream { append = { "Authorization" = "Bearer x" } }"#,
+                "single value",
+            ),
+            (r#"request_upstream { append = { "Cookie" = "a=1" } }"#, "single value"),
+            (r#"response_egress { append = { "Location" = "/x" } }"#, "single value"),
+            (r#"response_egress { set = { "bad name" = "x" } }"#, "invalid header name"),
+        ];
+        for (stage, expected) in rejected {
+            let (_, errors) = gateway_from(&format!(r#"path "/x" {{ backend = upstream("api") headers {{ {stage} }} }}"#));
+            assert!(
+                fatal(&errors).iter().any(|e| e.starts_with("route '/x': headers.") && e.contains(expected)),
+                "{stage}: {errors:?}"
+            );
+        }
+
+        let (_, errors) = gateway_from(
+            r#"path "/x" {
+                backend = upstream("api")
+                headers {
+                    request_ingress  { remove = ["Connection", "X-User-Id"] set = { "X-Edge" = "1" } }
+                    request_upstream { set = { "Host" = "api.internal", "Authorization" = "Bearer x" } append = { "Via" = "1.1 ophan", "X-Forwarded-For" = "10.0.0.1" } }
+                    response_origin  { remove = ["Server", "Set-Cookie"] set = { "X-Served-By" = "api" } }
+                    response_egress  { set = { "Cache-Control" = "no-store", "Vary" = "Origin" } append = { "Set-Cookie" = "a=1", "Vary" = "Accept" } }
+                }
+            }"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+    }
+
+    #[test]
+    fn route_params_in_rewrites_and_headers() {
+        let (gateway, errors) = gateway_from(
+            r#"path "/users/:id/*" {
+                backend = upstream("api")
+                rewrite { path = "/v2/accounts/{id}/{*}" }
+                headers { request_upstream { set = { "X-User-Id" = "{id}", "X-Note" = "{not a param}" } } }
+            }"#,
+        );
+        assert!(fatal(&errors).is_empty(), "{:?}", fatal(&errors));
+        let route = route(gateway.as_ref().unwrap(), "/users/:id/*");
+        assert!(matches!(&route.rewrite, Some(UriRewrite::Path { template, .. }) if template.has_params()));
+
+        let headers = route.headers.as_ref().unwrap();
+        assert_eq!(headers.request_upstream_templates.set.len(), 1);
+        assert_eq!(headers.request_upstream_templates.set[0].0, "x-user-id");
+        assert!(headers.request_upstream.set.iter().any(|(name, _)| name == "x-note"));
+
+        for body in [
+            r#"rewrite { path = "/v2/{user}" }"#,
+            r#"rewrite { path = "v2/{id}" }"#,
+            r#"rewrite { path = "/v2/{id}"  strip_prefix = "/users" }"#,
+            r#"rewrite { path = "/v2/a b/{id}" }"#,
+            r#"rewrite { path = "/v2/{id}#top" }"#,
+            r#"headers { request_upstream { set = { "X-User" = "{user}" } } }"#,
+        ] {
+            let (_, errors) = gateway_from(&format!(r#"path "/users/:id" {{ backend = upstream("api") {body} }}"#));
+            assert!(
+                fatal(&errors).iter().any(|e| e.starts_with("route '/users/:id'")),
+                "{body}: {errors:?}"
+            );
+        }
     }
 
     fn raw_auth<'a>() -> RawAuthConfig<'a> {
@@ -2712,7 +3773,7 @@ mod tests {
     fn auth_refresh_configures_oauth_client() {
         let raw = RawAuthConfig {
             client_id: Some("edge"),
-            client_secret: Some(RawSecretValue::Literal("s3cret")),
+            client_secret: Some(RawSecretValue::literal("s3cret")),
             refresh: Some(raw_refresh(Some(true), Some("https://auth.example.com/oauth/token"))),
             ..raw_auth()
         };
@@ -2751,6 +3812,41 @@ mod tests {
     }
 
     #[test]
+    fn auth_refresh_without_endpoint_uses_the_issuer_discovery_outside_oidc() {
+        let jwks = RawAuthMode::Jwks { uri: None, ttl: None, algorithms: vec!["RS256"] };
+        let raw = RawAuthConfig {
+            client_id: Some("edge"),
+            mode: Some(jwks),
+            refresh: Some(raw_refresh(None, None)),
+            ..raw_auth()
+        };
+        let client = build_auth_from_raw(&raw).unwrap().client.oauth_client.unwrap();
+        assert_eq!(client.token_endpoint, None);
+        assert_eq!(
+            client.discovery_url.as_deref(),
+            Some("https://auth.example.com/.well-known/openid-configuration")
+        );
+
+        let raw = RawAuthConfig {
+            client_id: Some("edge"),
+            refresh: Some(raw_refresh(None, None)),
+            ..raw_auth()
+        };
+        let client = build_auth_from_raw(&raw).unwrap().client.oauth_client.unwrap();
+        assert_eq!(client.discovery_url, None);
+    }
+
+    #[test]
+    fn auth_jwks_rejects_unknown_algorithms() {
+        let raw = RawAuthConfig {
+            mode: Some(RawAuthMode::Jwks { uri: None, ttl: None, algorithms: vec!["RS256", "RS265"] }),
+            ..raw_auth()
+        };
+        let err = build_auth_from_raw(&raw).unwrap_err();
+        assert!(err.contains("RS265"), "{err}");
+    }
+
+    #[test]
     fn auth_refresh_without_client_id_is_rejected() {
         let raw = RawAuthConfig { refresh: Some(raw_refresh(Some(true), None)), ..raw_auth() };
 
@@ -2759,10 +3855,140 @@ mod tests {
     }
 
     #[test]
+    fn inject_targets_keep_cookie_attributes() {
+        use crate::middlewares::auth::TokenDestination;
+        use ophan_net::http::cookies::SameSite;
+
+        let cookie = |same_site, secure| {
+            RawInjectTarget::Cookie(RawCookieConfig {
+                name: "op_token",
+                path: Some("/app"),
+                http_only: Some(false),
+                secure,
+                same_site,
+            })
+        };
+
+        match compile_inject_target(&cookie(Some("lax"), None)).unwrap() {
+            TokenDestination::Cookie { name, path, secure, http_only, same_site } => {
+                assert_eq!((name.as_str(), path.as_str()), ("op_token", "/app"));
+                assert!(secure);
+                assert!(!http_only);
+                assert_eq!(same_site, SameSite::Lax);
+            },
+            other => panic!("expected a cookie, got {other:?}"),
+        }
+        assert!(matches!(
+            compile_inject_target(&cookie(None, None)).unwrap(),
+            TokenDestination::Cookie { same_site: SameSite::Strict, .. }
+        ));
+
+        let err = compile_inject_target(&cookie(Some("None"), Some(false))).unwrap_err();
+        assert!(err.contains("secure"), "{err}");
+        let err = compile_inject_target(&cookie(Some("sometimes"), None)).unwrap_err();
+        assert!(err.contains("same_site"), "{err}");
+        let err = compile_inject_target(&RawInjectTarget::Header { name: "bad header" }).unwrap_err();
+        assert!(err.contains("bad header"), "{err}");
+        let err = compile_inject_target(&RawInjectTarget::Cookie(RawCookieConfig {
+            name: "",
+            path: None,
+            http_only: None,
+            secure: None,
+            same_site: None,
+        }))
+        .unwrap_err();
+        assert!(err.contains("name"), "{err}");
+    }
+
+    #[test]
+    fn static_keys_accept_any_base64_flavor() {
+        let key = b"secret-key-for-tests-32-bytes!!\xfb\xff";
+        for written in [
+            "c2VjcmV0LWtleS1mb3ItdGVzdHMtMzItYnl0ZXMhIfv/",
+            "c2VjcmV0LWtleS1mb3ItdGVzdHMtMzItYnl0ZXMhIfv_",
+            "c2VjcmV0LWtleS1mb3ItdGVzdHMtMzItYnl0ZXMhIfv_\n",
+        ] {
+            assert_eq!(
+                secret_key_bytes(&RawSecretValue::literal(written)).unwrap(),
+                key,
+                "{written:?}"
+            );
+        }
+
+        assert_eq!(secret_key_bytes(&RawSecretValue::literal("a2V5")).unwrap(), b"key");
+        assert_eq!(secret_key_bytes(&RawSecretValue::literal("a2V5MQ==")).unwrap(), b"key1");
+        assert_eq!(secret_key_bytes(&RawSecretValue::literal("a2V5MQ")).unwrap(), b"key1");
+
+        assert!(secret_key_bytes(&RawSecretValue::literal("not base64!")).is_err());
+        assert!(secret_key_bytes(&RawSecretValue::literal("")).unwrap_err().contains("empty"));
+    }
+
+    fn secret_file(content: &[u8]) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        file
+    }
+
+    fn file_secret(path: &str, format: Option<SecretFormat>) -> RawSecretValue<'_> {
+        RawSecretValue { source: RawSecretSource::File(path), format }
+    }
+
+    #[test]
+    fn secrets_decode_with_their_format() {
+        let text = secret_file(b"s3cret\n");
+        let text = text.path().to_str().unwrap();
+        assert_eq!(file_secret(text, None).resolve().unwrap(), "s3cret");
+        assert_eq!(file_secret(text, Some(SecretFormat::Utf8)).resolve().unwrap(), "s3cret");
+
+        let standard = secret_file(b"+/8=\n");
+        let standard = standard.path().to_str().unwrap();
+        assert_eq!(
+            file_secret(standard, Some(SecretFormat::Base64)).bytes(SecretFormat::Utf8).unwrap(),
+            b"\xfb\xff"
+        );
+        assert!(file_secret(standard, Some(SecretFormat::Base64Url)).bytes(SecretFormat::Utf8).is_err());
+
+        let url_safe = secret_file(b"-_8");
+        let url_safe = url_safe.path().to_str().unwrap();
+        assert_eq!(
+            file_secret(url_safe, Some(SecretFormat::Base64Url)).bytes(SecretFormat::Utf8).unwrap(),
+            b"\xfb\xff"
+        );
+        let err = file_secret(url_safe, Some(SecretFormat::Base64Url)).resolve().unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        let wrapped = secret_file(b"czNj\ncmV0\n");
+        let wrapped = wrapped.path().to_str().unwrap();
+        assert_eq!(file_secret(wrapped, Some(SecretFormat::Base64)).resolve().unwrap(), "s3cret");
+
+        let err = file_secret("/nonexistent/ophan-secret", None).resolve().unwrap_err();
+        assert!(err.contains("/nonexistent/ophan-secret"), "{err}");
+
+        let empty = secret_file(b"\n");
+        let err = file_secret(empty.path().to_str().unwrap(), None).resolve().unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+
+        let blank = secret_file(b"=\n");
+        let err = file_secret(blank.path().to_str().unwrap(), Some(SecretFormat::Base64)).resolve().unwrap_err();
+        assert!(err.contains("file(\""), "{err}");
+    }
+
+    #[test]
+    fn static_keys_are_base64_unless_they_name_a_format() {
+        let base64 = secret_file(b"a2V5");
+        let base64 = base64.path().to_str().unwrap();
+        assert_eq!(secret_key_bytes(&file_secret(base64, None)).unwrap(), b"key");
+        assert_eq!(
+            secret_key_bytes(&file_secret(base64, Some(SecretFormat::Utf8))).unwrap(),
+            b"a2V5"
+        );
+    }
+
+    #[test]
     fn auth_client_secret_from_missing_env_is_rejected() {
         let raw = RawAuthConfig {
             client_id: Some("edge"),
-            client_secret: Some(RawSecretValue::Env(EnvVar("OPHAN_TEST_UNSET_CLIENT_SECRET".into()))),
+            client_secret: Some(RawSecretValue::env("OPHAN_TEST_UNSET_CLIENT_SECRET")),
             ..raw_auth()
         };
 

@@ -13,7 +13,7 @@ use cache::MemoryCache;
 use flatkit::str::ImmerStr;
 
 pub use auth::oauth::{GrantType, KEY_REFETCH_COOLDOWN, OAuthClient};
-pub use auth::validator::JwtValidator;
+pub use auth::validator::{JwtValidator, ReplayCache, ReplayStore, replay_key};
 pub use auth::{
     CnfClaim, DPoPRequestContext, OidcConfiguration, RawToken, Refreshed, TokenRequest, TokenResponse, TokenType, claims::Claims,
     generate_dpop_nonce,
@@ -53,6 +53,13 @@ impl AuthService {
             refreshes: MemoryCache::new(REFRESH_CACHE_CAPACITY).with_negative_ttl(REFRESH_SHARE_TTL),
             refresh_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REFRESHES)),
         }
+    }
+
+    /// Records DPoP proofs in `replay` instead of this process's memory, so a proof replayed
+    /// against another replica sharing the store is detected.
+    pub fn with_dpop_replay_store(mut self, replay: Box<dyn ReplayStore>) -> Self {
+        self.dpop_validator = DpopValidator::with_replay_store(replay);
+        self
     }
 
     pub async fn authenticate(

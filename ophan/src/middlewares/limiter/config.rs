@@ -6,6 +6,8 @@ use std::{
 
 use flatkit::matchers::PathMatcherSet;
 
+use super::store::KeyHasher;
+
 /// Configuration for the rate limiter middleware.
 ///
 /// Controls the rate limit, burst tolerance, algorithm, client identification,
@@ -20,6 +22,7 @@ pub struct LimiterConfig {
     /// Identity of this policy instance. Clients are counted separately per scope,
     /// so routes with different policies never share counters.
     pub scope: u64,
+    pub key_hasher: KeyHasher,
 }
 
 impl LimiterConfig {
@@ -53,6 +56,7 @@ impl Default for LimiterConfig {
             identifier: LimiterIdentifier::default(),
             skip_patterns: None,
             scope: Self::next_scope(),
+            key_hasher: KeyHasher::default(),
         }
     }
 }

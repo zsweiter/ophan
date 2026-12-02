@@ -918,3 +918,97 @@ fn catch_all_keeps_the_base_methods_an_explicit_route_does_not_take() {
     assert_eq!(*r.match_route(None, &http::Method::OPTIONS, "/users").unwrap().value, 2);
     assert_eq!(*r.match_route(None, &http::Method::OPTIONS, "/users/42").unwrap().value, 1);
 }
+
+#[test]
+fn allowed_methods_of_a_path() {
+    let mut r = Router::new();
+    r.add_route("/a", HttpMethodSet::new(HttpMethod::GET), vec![], 1).unwrap();
+    r.add_route("/a", HttpMethodSet::new(HttpMethod::POST | HttpMethod::DELETE), vec![], 2).unwrap();
+    r.add_route("/files/*", HttpMethodSet::new(HttpMethod::PUT), vec![], 3).unwrap();
+
+    assert_eq!(r.allowed_methods(None, "/a").as_deref(), Some("GET, POST, DELETE"));
+    assert_eq!(r.allowed_methods(None, "/a/").as_deref(), Some("GET, POST, DELETE"));
+    assert_eq!(r.allowed_methods(None, "/files").as_deref(), Some("PUT"));
+    assert_eq!(r.allowed_methods(None, "/missing"), None);
+}
+
+#[test]
+fn any_host_serves_unlisted_hosts() {
+    let mut r = router();
+    r.add_route("/", HttpMethodSet::all(), vec!["api.example.com"], 1).unwrap();
+    r.add_route("/", HttpMethodSet::all(), vec![crate::ANY_HOST], 2).unwrap();
+    r.add_route("/", HttpMethodSet::all(), vec!["*.example.com"], 3).unwrap();
+
+    assert_eq!(
+        *r.match_route(Some("api.example.com"), &http::Method::GET, "/").unwrap().value,
+        1
+    );
+    assert_eq!(
+        *r.match_route(Some("www.example.com"), &http::Method::GET, "/").unwrap().value,
+        3
+    );
+    assert_eq!(
+        *r.match_route(Some("10.0.0.7:8080"), &http::Method::GET, "/").unwrap().value,
+        2
+    );
+    assert_eq!(*r.match_route(Some("other.org"), &http::Method::GET, "/").unwrap().value, 2);
+}
+
+#[test]
+fn local_hosts_cover_loopback_names() {
+    let mut r = router();
+    r.add_route("/", HttpMethodSet::all(), crate::LOCAL_HOSTS.to_vec(), 1).unwrap();
+
+    for host in ["localhost", "LOCALHOST:8080", "api.localhost", "a.b.localhost:3000", "127.0.0.1:8080", "[::1]:8080"] {
+        assert_eq!(
+            *r.match_route(Some(host), &http::Method::GET, "/").unwrap().value,
+            1,
+            "{host}"
+        );
+    }
+    for host in ["example.com", "10.0.0.7", "localhost.example.com", "127.0.0.2"] {
+        assert!(r.match_route(Some(host), &http::Method::GET, "/").is_err(), "{host}");
+    }
+}
+
+#[test]
+fn parameter_and_wildcard_on_the_same_prefix() {
+    let mut r = router();
+    r.add_route("/users/*", HttpMethodSet::all(), vec![], 3).unwrap();
+    r.add_route("/users/me", HttpMethodSet::all(), vec![], 1).unwrap();
+    r.add_route("/users/:id", HttpMethodSet::all(), vec![], 2).unwrap();
+
+    for (path, expected) in [("/users/me", 1), ("/users/42", 2), ("/users/42/avatar.png", 3), ("/users", 3), ("/users/", 3)] {
+        assert_eq!(
+            *r.match_route(None, &http::Method::GET, path).unwrap().value,
+            expected,
+            "{path}"
+        );
+    }
+
+    let matched = r.match_route(None, &http::Method::GET, "/users/42").unwrap();
+    assert_eq!(matched.params.iter().next().map(|(_, v)| v), Some("42"));
+}
+
+#[test]
+fn wildcard_serves_methods_the_parameter_route_does_not() {
+    let mut r = router();
+    r.add_route("/users/:id", HttpMethodSet::new(HttpMethod::GET), vec![], 1).unwrap();
+    r.add_route("/users/*", HttpMethodSet::all(), vec![], 2).unwrap();
+
+    assert_eq!(*r.match_route(None, &http::Method::GET, "/users/42").unwrap().value, 1);
+    assert_eq!(*r.match_route(None, &http::Method::POST, "/users/42").unwrap().value, 2);
+}
+
+#[test]
+fn method_not_allowed_without_a_wildcard() {
+    let mut r = router();
+    r.add_route("/users/:id", HttpMethodSet::new(HttpMethod::GET), vec![], 1).unwrap();
+    r.add_route("/files/*", HttpMethodSet::all(), vec![], 2).unwrap();
+
+    assert!(matches!(
+        r.match_route(None, &http::Method::POST, "/users/42"),
+        Err(MatchError::MethodNotAllowed)
+    ));
+    assert_eq!(r.allowed_methods(None, "/users/42").as_deref(), Some("GET"));
+}

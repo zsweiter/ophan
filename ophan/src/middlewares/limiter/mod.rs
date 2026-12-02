@@ -11,16 +11,13 @@ pub use context::RateLimitContext;
 use ophan_auth::Claims;
 use ophan_net::http::header;
 use ophan_net::proxy::{RequestParts, ResponseParts};
-pub use store::MemoryRateLimiter;
+pub use store::{KeyHasher, MemoryRateLimiter};
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 
-use crate::{
-    gateway::OphanCtx,
-    middlewares::{
-        FilterAction,
-        limiter::store::{LimiterBackend, LimiterKey, RateLimiter},
-    },
+use crate::middlewares::{
+    FilterAction,
+    limiter::store::{LimiterBackend, LimiterKey, RateLimiter},
 };
 
 pub struct RateLimitMiddleware {
@@ -44,7 +41,12 @@ impl RateLimitMiddleware {
         }
     }
 
-    pub fn on_request(&self, request: &RequestParts, config: &LimiterConfig, ctx: &mut OphanCtx) -> FilterAction {
+    pub fn on_request(
+        &self,
+        request: &RequestParts,
+        config: &LimiterConfig,
+        ctx: &mut crate::middlewares::PolicyScope<'_>,
+    ) -> FilterAction {
         if config.skip_patterns.as_ref().is_some_and(|p| p.is_match(request.uri.path().as_bytes())) {
             return FilterAction::Continue;
         }
@@ -89,40 +91,42 @@ impl RateLimitMiddleware {
 
     pub fn resolve_key(&self, config: &LimiterConfig, ip: IpAddr, claims: Option<&Claims>, headers: &HeaderMap) -> LimiterKey {
         let scope = config.scope;
+        let hasher = &config.key_hasher;
+        let by_ip = || LimiterKey::from_raw_hash(hasher.hash_ip(ip), scope);
 
         match &config.identifier {
-            LimiterIdentifier::Ip => LimiterKey::from_ip(ip, scope),
+            LimiterIdentifier::Ip => by_ip(),
 
             LimiterIdentifier::Token(path) => {
                 let claim_value = claims.and_then(|c| c.get_by_dot(path));
 
                 let Some(sub) = claim_value else {
-                    tracing::debug!(
+                    tracing::warn!(
                         path = %path,
                         client_ip = %ip,
                         "Token identifier claim not found; degrading to IP rate limiting"
                     );
 
-                    return LimiterKey::from_ip(ip, scope);
+                    return by_ip();
                 };
 
-                LimiterKey::from_raw_hash(store::hash_identifier(sub.as_bytes()), scope)
+                LimiterKey::from_raw_hash(hasher.hash(sub.as_bytes()), scope)
             },
 
             LimiterIdentifier::Header(header_name) => {
                 let header_bytes = match headers.get(header_name) {
                     Some(val) => val.as_bytes(),
                     None => {
-                        tracing::debug!(
+                        tracing::warn!(
                             header = %header_name,
                             client_ip = %ip,
                             "Rate limit header not found; degrading to IP rate limiting"
                         );
-                        return LimiterKey::from_ip(ip, scope);
+                        return by_ip();
                     },
                 };
 
-                LimiterKey::from_raw_hash(store::hash_identifier(header_bytes), scope)
+                LimiterKey::from_raw_hash(hasher.hash(header_bytes), scope)
             },
         }
     }
@@ -131,7 +135,7 @@ impl RateLimitMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway::OphanCtx;
+    use crate::middlewares::TestScope;
     use context::{RateLimit, RemainingRequests, ResetAt};
     use http::HeaderValue;
     use std::net::{IpAddr, Ipv4Addr};
@@ -149,6 +153,7 @@ mod tests {
             identifier: LimiterIdentifier::Ip,
             skip_patterns: None,
             scope: 0,
+            key_hasher: Default::default(),
         }
     }
 
@@ -156,10 +161,8 @@ mod tests {
         pingora::http::RequestHeader::build(method, path.as_bytes(), None).unwrap()
     }
 
-    fn make_ctx(client_ip: IpAddr) -> OphanCtx {
-        let mut ctx = OphanCtx::new();
-        ctx.client_addr = client_ip;
-        ctx
+    fn make_ctx(client_ip: IpAddr) -> TestScope {
+        TestScope { client_addr: client_ip, ..Default::default() }
     }
 
     fn make_middleware() -> RateLimitMiddleware {
@@ -173,7 +176,8 @@ mod tests {
         let mw = make_middleware();
         let cfg = make_config(5, 60, RateLimitAlgorithm::SlidingWindow);
         let req = make_request("GET", "/api/data");
-        let mut ctx = make_ctx(ip(1));
+        let mut owned_ctx = make_ctx(ip(1));
+        let mut ctx = owned_ctx.scope();
 
         let action = mw.on_request(&req, &cfg, &mut ctx);
         assert!(matches!(action, FilterAction::Continue));
@@ -185,7 +189,8 @@ mod tests {
         let mw = make_middleware();
         let cfg = make_config(2, 60, RateLimitAlgorithm::SlidingWindow);
         let req = make_request("GET", "/api/data");
-        let mut ctx = make_ctx(ip(1));
+        let mut owned_ctx = make_ctx(ip(1));
+        let mut ctx = owned_ctx.scope();
 
         mw.on_request(&req, &cfg, &mut ctx);
         mw.on_request(&req, &cfg, &mut ctx);
@@ -200,7 +205,8 @@ mod tests {
         let mw = make_middleware();
         let cfg = make_config(10, 60, RateLimitAlgorithm::SlidingWindow);
         let req = make_request("GET", "/api/data");
-        let mut ctx = make_ctx(ip(1));
+        let mut owned_ctx = make_ctx(ip(1));
+        let mut ctx = owned_ctx.scope();
 
         mw.on_request(&req, &cfg, &mut ctx);
 
@@ -216,12 +222,15 @@ mod tests {
         let cfg = make_config(1, 60, RateLimitAlgorithm::SlidingWindow);
         let req = make_request("GET", "/");
 
-        let mut ctx1 = make_ctx(ip(1));
+        let mut owned_ctx1 = make_ctx(ip(1));
+
+        let mut ctx1 = owned_ctx1.scope();
         let action1 = mw.on_request(&req, &cfg, &mut ctx1);
         assert!(matches!(action1, FilterAction::Continue));
 
         // Different IP should have its own limit
-        let mut ctx2 = make_ctx(ip(2));
+        let mut owned_ctx2 = make_ctx(ip(2));
+        let mut ctx2 = owned_ctx2.scope();
         let action2 = mw.on_request(&req, &cfg, &mut ctx2);
         assert!(matches!(action2, FilterAction::Continue));
     }
@@ -231,7 +240,8 @@ mod tests {
         let mw = make_middleware();
         let cfg = make_config(5, 60, RateLimitAlgorithm::TokenBucket);
         let req = make_request("GET", "/");
-        let mut ctx = make_ctx(ip(1));
+        let mut owned_ctx = make_ctx(ip(1));
+        let mut ctx = owned_ctx.scope();
 
         let action = mw.on_request(&req, &cfg, &mut ctx);
         assert!(matches!(action, FilterAction::Continue));
@@ -347,9 +357,9 @@ mod tests {
         headers.insert("x-api-key", HeaderValue::from_static("my-key-123"));
 
         let claims = Claims {
-            sub: "user1".into(),
+            sub: Some("user1".into()),
             exp: 9999999999,
-            iat: 0,
+            iat: None,
             nbf: None,
             iss: None,
             aud: None,
@@ -387,9 +397,9 @@ mod tests {
         cfg.identifier = LimiterIdentifier::Token("sub".to_string());
 
         let claims = Claims {
-            sub: "user-abc".into(),
+            sub: Some("user-abc".into()),
             exp: 9999999999,
-            iat: 0,
+            iat: None,
             nbf: None,
             iss: None,
             aud: None,
@@ -443,7 +453,8 @@ mod tests {
         let mw = make_middleware();
         let cfg = make_config(2, 60, RateLimitAlgorithm::SlidingWindow);
         let req = make_request("GET", "/api/data");
-        let mut ctx = make_ctx(ip(1));
+        let mut owned_ctx = make_ctx(ip(1));
+        let mut ctx = owned_ctx.scope();
 
         // Request 1: allowed
         let action = mw.on_request(&req, &cfg, &mut ctx);

@@ -5,8 +5,9 @@ pub mod limiter;
 pub mod rewrites;
 pub mod waf;
 
+use std::net::IpAddr;
+
 use crate::{
-    gateway::OphanCtx,
     middlewares::{
         auth::{AuthContext, AuthMiddleware},
         cors::{CorsContext, CorsMiddleware},
@@ -29,7 +30,48 @@ pub struct PolicyContext {
     pub cors: Option<CorsContext>,         // stage 1
     pub waf: Option<WafContext>,           // stage 2
     pub limiter: Option<RateLimitContext>, // stage 3
-    pub auth: Option<AuthContext>,         // stage 4
+    pub auth: Option<Box<AuthContext>>,    // stage 4
+}
+
+/// What the policies of a request read and record: who the client is, the outcome of each
+/// policy and the request headers the response varies on.
+pub struct PolicyScope<'a> {
+    pub client_addr: IpAddr,
+    /// Scheme the client used.
+    pub scheme: &'static str,
+    pub policies: &'a mut PolicyContext,
+    pub vary: &'a mut VarySet,
+}
+
+/// Owner of the state of a [`PolicyScope`] in tests.
+#[cfg(test)]
+pub struct TestScope {
+    pub client_addr: IpAddr,
+    pub policies: PolicyContext,
+    pub vary: VarySet,
+}
+
+#[cfg(test)]
+impl Default for TestScope {
+    fn default() -> Self {
+        Self {
+            client_addr: IpAddr::from([127, 0, 0, 1]),
+            policies: PolicyContext::default(),
+            vary: VarySet::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl TestScope {
+    pub fn scope(&mut self) -> PolicyScope<'_> {
+        PolicyScope {
+            client_addr: self.client_addr,
+            scheme: "http",
+            policies: &mut self.policies,
+            vary: &mut self.vary,
+        }
+    }
 }
 
 pub enum FilterAction {
@@ -75,7 +117,7 @@ impl Pipeline {
 
     /// Pre-request processing pipeline.
     /// This function is called before the request is forwarded to the backend.
-    pub async fn on_request(&self, req: &RequestParts, route: &HttpRoute, ctx: &mut OphanCtx) -> FilterAction {
+    pub async fn on_request(&self, req: &RequestParts, route: &HttpRoute, ctx: &mut PolicyScope<'_>) -> FilterAction {
         if let Some(cors) = route.cors_policy.as_ref() {
             // The router admits OPTIONS on CORS routes for preflights only.
             let not_preflight =
@@ -123,7 +165,7 @@ impl Pipeline {
         route: &HttpRoute,
         body: &mut Option<Bytes>,
         _body_end: bool,
-        ctx: &mut OphanCtx,
+        ctx: &mut PolicyScope<'_>,
     ) -> FilterAction {
         let Some(waf_config) = route.waf_policy.as_ref() else {
             return FilterAction::Continue;
