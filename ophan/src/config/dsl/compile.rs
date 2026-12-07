@@ -228,6 +228,14 @@ fn compile_admin_endpoint(
     }
 }
 
+/// The `admin` block of `master` alone, for the probe command.
+pub fn compile_master_admin(raw: &RawMaster) -> CResult<Option<AdminConfig>> {
+    let mut errors = Vec::new();
+    let admin = raw.admin.as_ref().and_then(|admin| compile_admin(admin, &mut errors));
+    errors.retain(|e| !e.warning);
+    if errors.is_empty() { Ok(admin) } else { Err(errors) }
+}
+
 fn compile_admin(raw: &RawAdmin, errors: &mut Vec<CompileError>) -> Option<AdminConfig> {
     let Some(listen) = raw.listen else {
         errors.push(CompileError::new("admin: 'listen' is required".to_string()));
@@ -601,27 +609,27 @@ fn compile_listener(raw: &RawListener, errors: &mut Vec<CompileError>) -> Option
                 Some("required") => true,
                 Some("none") => false,
                 Some("optional") => {
-                    errors.push(CompileError::warning(format!(
-                        "listener '{}': ssl client_auth = \"optional\" is not supported by the TLS backend, client certificates are not requested",
+                    // The TLS backend currently only conveys a client_auth_required bool
+                    // (domain.rs -> vendored s2n TlsSettings::build), so "optional" would
+                    // silently degrade to "none": presented client certificates would
+                    // never be requested or validated against client_ca. Supporting it
+                    // needs a vendored-listener patch (upstreamable); until that lands,
+                    // reject the value instead of serving a silently weakened mTLS
+                    // configuration.
+                    errors.push(CompileError::new(format!(
+                        "listener '{}': ssl client_auth = \"optional\" is not supported by the TLS backend; use \"required\" or \"none\"",
                         name
                     )));
                     false
                 },
                 Some(other) => {
                     errors.push(CompileError::new(format!(
-                        "listener '{}': ssl client_auth '{}' is not supported, expected 'required', 'optional' or 'none'",
+                        "listener '{}': ssl client_auth '{}' is not supported, expected 'required' or 'none'",
                         name, other
                     )));
                     false
                 },
             };
-
-            if client_auth_required && client_ca.is_none() {
-                errors.push(CompileError::new(format!(
-                    "listener '{}': ssl client_auth = \"required\" needs client_ca",
-                    name
-                )));
-            }
 
             if !ssl.ciphers.is_empty() {
                 errors.push(CompileError::warning(format!(
@@ -1702,15 +1710,17 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
 
     let sources = match raw.sources.as_ref() {
         Some(sources) => sources.iter().map(compile_token_source).collect::<Result<_, _>>()?,
-        None => Box::new([TokenSource::bearer()]) as Box<[TokenSource]>,
+        None => TokenSource::defaults(),
     };
     let dpop_source = (!inner_config.dpop_policy.is_disabled()).then(TokenSource::dpop);
+    let dpop_refresh_header = compile_dpop_refresh_header(raw.refresh.as_ref())?;
 
     Ok(AuthConfig {
         client: inner_config,
         sources,
         refresh_sources,
         dpop_source,
+        dpop_refresh_header,
         inject_access_token_into,
         inject_refresh_token_into,
         token_ttl: None,
@@ -1861,6 +1871,9 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
     }
     if let Some(ref refresh) = overrides.refresh {
         cfg.refresh_sources = refresh.sources.as_ref().map(compile_token_source).transpose()?;
+        if refresh.dpop_header.is_some() {
+            cfg.dpop_refresh_header = compile_dpop_refresh_header(Some(refresh))?;
+        }
         if let Some(ref inject) = refresh.inject {
             cfg.inject_access_token_into = inject.access_token.iter().map(compile_inject_target).collect::<Result<_, _>>()?;
             cfg.inject_refresh_token_into = inject.refresh_token.iter().map(compile_inject_target).collect::<Result<_, _>>()?;
@@ -1871,6 +1884,15 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
     }
 
     Ok(())
+}
+
+fn compile_dpop_refresh_header(refresh: Option<&RawRefreshConfig>) -> Result<HeaderName, String> {
+    match refresh.and_then(|r| r.dpop_header) {
+        Some(name) => {
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| format!("auth: invalid refresh dpop_header '{name}': {e}"))
+        },
+        None => Ok(crate::middlewares::auth::DEFAULT_DPOP_REFRESH_HEADER),
+    }
 }
 
 fn compile_token_source(raw: &RawTokenSource) -> Result<TokenSource, String> {
@@ -2343,7 +2365,19 @@ fn parse_ip_ranges(name: &str, field: &str, ranges: &[&str], errors: &mut Vec<Co
 }
 
 fn compile_permissions(name: &str, raw: Option<&str>, address: &ListenerAddress, errors: &mut Vec<CompileError>) -> Option<u32> {
-    let raw = raw?;
+    // A unix socket's file mode is its only access control (compile_listener_access
+    // already rejects `firewall` here): omission must not silently fall back to the
+    // listener's default socket mode, so require it explicitly for unix listeners.
+    let raw = match raw {
+        Some(raw) => raw,
+        None if matches!(address, ListenerAddress::Tcp(_)) => return None,
+        None => {
+            errors.push(CompileError::new(format!(
+                "listener '{name}': unix sockets authorize with `permissions`; set an octal mode like \"0660\""
+            )));
+            return None;
+        },
+    };
 
     if matches!(address, ListenerAddress::Tcp(_)) {
         errors.push(CompileError::new(format!(
@@ -2966,6 +3000,7 @@ mod tests {
         let (listener, errors) = listener_from(
             r#"listener "l" {
                 address = "unix:/run/ophan/edge.sock"
+                permissions = "0660"
                 trusted_proxies {
                     real_ip_header = "X-Forwarded-For"
                     require_header { name = "X-Origin-Secret" value = "s3cret" }
@@ -3012,6 +3047,17 @@ mod tests {
     fn unix_socket_requires_real_ip_header() {
         let (_, errors) = listener_from(r#"listener "uds" { address = "unix:/run/ophan.sock" }"#);
         assert!(fatal(&errors).iter().any(|e| e.contains("real_ip_header` is required")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_requires_permissions() {
+        // The socket file mode is the sole access control on a unix listener (firewall
+        // is rejected there): an omitted `permissions` must be a compile error instead
+        // of silently falling back to the listener default mode.
+        let (_, errors) =
+            listener_from(r#"listener "uds" { address = "unix:/run/ophan.sock" trusted_proxies { real_ip_header = "X-Forwarded-For" } }"#);
+        assert!(fatal(&errors).iter().any(|e| e.contains("unix sockets authorize with `permissions`")));
     }
 
     #[cfg(unix)]
@@ -3766,7 +3812,13 @@ mod tests {
     }
 
     fn raw_refresh<'a>(enabled: Option<bool>, endpoint: Option<&'a str>) -> RawRefreshConfig<'a> {
-        RawRefreshConfig { enabled, endpoint, sources: None, inject: None }
+        RawRefreshConfig {
+            enabled,
+            endpoint,
+            dpop_header: None,
+            sources: None,
+            inject: None,
+        }
     }
 
     #[test]
@@ -3844,6 +3896,31 @@ mod tests {
         };
         let err = build_auth_from_raw(&raw).unwrap_err();
         assert!(err.contains("RS265"), "{err}");
+    }
+
+    #[test]
+    fn auth_refresh_names_the_dpop_refresh_header() {
+        let raw = RawAuthConfig {
+            client_id: Some("edge"),
+            refresh: Some(raw_refresh(None, None)),
+            ..raw_auth()
+        };
+        assert_eq!(build_auth_from_raw(&raw).unwrap().dpop_refresh_header, "dpop-refresh");
+
+        let custom = RawRefreshConfig {
+            dpop_header: Some("X-Refresh-Proof"),
+            ..raw_refresh(None, None)
+        };
+        let raw = RawAuthConfig { client_id: Some("edge"), refresh: Some(custom), ..raw_auth() };
+        assert_eq!(build_auth_from_raw(&raw).unwrap().dpop_refresh_header, "x-refresh-proof");
+
+        let invalid = RawRefreshConfig { dpop_header: Some("bad header"), ..raw_refresh(None, None) };
+        let raw = RawAuthConfig {
+            client_id: Some("edge"),
+            refresh: Some(invalid),
+            ..raw_auth()
+        };
+        assert!(build_auth_from_raw(&raw).unwrap_err().contains("dpop_header"));
     }
 
     #[test]

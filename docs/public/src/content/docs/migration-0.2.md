@@ -270,7 +270,7 @@ orchestrator above it. See [Deployment](/deployment#graceful-shutdown).
 | PID file and upgrade socket in `/tmp/ophan` | No PID file, no in-place binary upgrade: a new version is a new container |
 | Volume `/var/log/ophan`                     | Removed: logs go to stderr (JSON), access log to stdout                   |
 | Port 80                                     | Ports 80 and 9090 (admin listener)                                        |
-| No health check                             | `HEALTHCHECK` runs `httpcheck` on the ready probe                         |
+| No health check                             | `HEALTHCHECK` runs `ophan --probe` on the ready probe                     |
 | 3s wait + 5s for in-flight requests         | `shutdown { drain_delay = "2s"  timeout = "3s" }`                         |
 | Reload on `SIGHUP` only                     | `reload { watch = "10s" }`, and `SIGHUP`                                  |
 

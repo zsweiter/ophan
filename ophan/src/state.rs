@@ -341,15 +341,21 @@ impl AppState {
 
     /// Checks if listeners differ significantly.
     ///
-    /// Compares network-level options (address, TLS, transport) to determine if
-    /// listener updates require a socket reload, while ignoring metadata like names.
+    /// Compares network-level options (address, TLS, transport, unix socket
+    /// permissions) to determine if listener updates require a socket reload,
+    /// while ignoring metadata like names. `permissions` is included because it
+    /// is applied only at bind time (`uds::set_perms`): a hot-reload swap cannot
+    /// re-apply it, so a change must take the restart-required path instead of
+    /// being reported as successfully applied while silently ignored.
     fn listeners_changed(&self, a: &[Arc<ListenerConfig>], b: &[Arc<ListenerConfig>]) -> bool {
         // Fail-fast detect remove or add new listeners
         if a.len() != b.len() {
             return true;
         }
 
-        a.iter().zip(b.iter()).any(|(a, b)| a.address != b.address || a.security != b.security)
+        a.iter()
+            .zip(b.iter())
+            .any(|(a, b)| a.address != b.address || a.security != b.security || a.permissions != b.permissions)
     }
 }
 

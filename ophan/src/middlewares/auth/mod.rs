@@ -1,12 +1,14 @@
+mod challenge;
 mod context;
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use flatkit::matchers::PathMatcherSet;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header, header::InvalidHeaderName};
 use ophan_auth::{
-    AuthConfig as InnerAuthConfig, AuthService, Claims, DPoPRequestContext, DpopPolicy, JwtValidator, OAuthClient, RawToken,
-    TokenType,
+    AuthConfig as InnerAuthConfig, AuthService, Claims, DPoPRequestContext, DpopPolicy, DpopRefresh, JwtValidator, OAuthClient,
+    RawToken, TokenType,
 };
 use ophan_net::{
     http::{
@@ -21,10 +23,14 @@ use crate::{
     middlewares::{FilterAction, PolicyScope},
 };
 
+pub use challenge::AuthChallenge;
 pub use context::{AuthContext, RefreshedTokens};
 
 /// RFC 9449 §4.1: header carrying the DPoP proof.
 const DPOP_HEADER: HeaderName = HeaderName::from_static("dpop");
+
+/// Header carrying the proof a client signed for the token endpoint, to refresh a DPoP session.
+pub const DEFAULT_DPOP_REFRESH_HEADER: HeaderName = HeaderName::from_static("dpop-refresh");
 
 /// Total timeout for requests to identity providers.
 const IDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +54,17 @@ impl TokenSource {
     /// Standard Authorization: Bearer <token>.
     pub fn bearer() -> Self {
         Self::Header { name: header::AUTHORIZATION, prefix: Some("Bearer ".into()) }
+    }
+
+    /// Authorization: DPoP <token> (RFC 9449 §7.1).
+    pub fn dpop_token() -> Self {
+        Self::Header { name: header::AUTHORIZATION, prefix: Some("DPoP ".into()) }
+    }
+
+    /// Token sources without a `sources` block: `Authorization` with the `Bearer` or the
+    /// `DPoP` scheme. The DPoP policy decides which of them is accepted.
+    pub fn defaults() -> Box<[Self]> {
+        Box::new([Self::bearer(), Self::dpop_token()])
     }
 
     /// DPoP proof header.
@@ -127,6 +144,9 @@ pub struct AuthConfig {
     /// DPoP policy is disabled.
     pub dpop_source: Option<TokenSource>,
 
+    /// Header carrying the proof for the token endpoint that refreshes an expired DPoP session.
+    pub dpop_refresh_header: HeaderName,
+
     /// Where to inject a refreshed access token.
     pub inject_access_token_into: Box<[TokenDestination]>,
 
@@ -191,17 +211,18 @@ impl AuthMiddleware {
             return FilterAction::Continue;
         }
 
-        match self.authenticate_request(request, scheme, config).await {
+        match self.authenticate_request(request, scheme, config, Some(ctx.client_addr)).await {
             Ok(auth) => {
                 ctx.policies.auth = Some(Box::new(AuthContext::new(auth.claims, auth.refresh)));
 
                 FilterAction::Continue
             },
 
-            Err(err) => {
+            Err(refusal) => {
                 ctx.policies.auth = None;
+                ctx.policies.auth_challenge = refusal.challenge.map(Box::new);
 
-                FilterAction::Reject(err.kind.into())
+                FilterAction::Reject(refusal.error.kind.into())
             },
         }
     }
@@ -229,61 +250,108 @@ impl AuthMiddleware {
         request: &RequestParts,
         scheme: &str,
         config: &AuthConfig,
-    ) -> Result<Authentication, GatewayError> {
+        principal: Option<IpAddr>,
+    ) -> Result<Authentication, Refusal> {
         let tokens = Self::extract_request_tokens(&request.headers, &request.uri, config);
 
         let Some(access_token) = tokens.access_token else {
             return match tokens.refresh_token {
-                Some(refresh) => self.refresh_session(&config.client, refresh, tokens.dpop_proof).await,
-                None => Err(GatewayError::from(StatusCode::UNAUTHORIZED)),
+                Some(refresh) => self.refresh_session(config, refresh, principal).await,
+                None => Err(Refusal::auth(config, &tokens, &ophan_auth::Error::MissingToken, None)),
             };
         };
 
-        let raw_token = RawToken { token: access_token, ttype: tokens.access_token_type };
+        let raw_token = RawToken { token: access_token, ttype: tokens.access_token_type.clone() };
 
-        let dpop_proof = DPoPRequestContext {
+        match self
+            .auth_service
+            .authenticate(&config.client, raw_token, Self::proof_context(request, scheme, &tokens))
+            .await
+        {
+            Ok(claims) => Ok(Authentication { claims, refresh: None }),
+
+            Err(err) if err.is_refreshable() => match tokens.refresh_token {
+                Some(refresh) if tokens.access_token_type == TokenType::DPoP => {
+                    self.refresh_dpop_session(request, scheme, config, &tokens, refresh, err, principal).await
+                },
+                Some(refresh) => self.refresh_session(config, refresh, principal).await,
+                None => Err(Refusal::auth(config, &tokens, &err, None)),
+            },
+
+            Err(err) => Err(Refusal::auth(config, &tokens, &err, None)),
+        }
+    }
+
+    fn proof_context<'a>(request: &'a RequestParts, scheme: &'a str, tokens: &RequestTokens<'a>) -> DPoPRequestContext<'a> {
+        DPoPRequestContext {
             dpop_proof: tokens.dpop_proof,
             method: request.method.as_str(),
             scheme,
             authority: Self::request_authority(request),
             path: request.uri.path(),
             nonce: None,
-        };
-
-        match self.auth_service.authenticate(&config.client, raw_token, dpop_proof).await {
-            Ok(claims) => Ok(Authentication { claims, refresh: None }),
-
-            Err(err) if err.is_refreshable() => match tokens.refresh_token {
-                Some(refresh) => self.refresh_session(&config.client, refresh, tokens.dpop_proof).await,
-                None => Err(auth_error_to_gateway(err)),
-            },
-
-            Err(err) => Err(auth_error_to_gateway(err)),
         }
     }
 
+    /// Refreshes a Bearer session, or one presented without an access token.
     async fn refresh_session(
         &self,
-        config: &InnerAuthConfig,
+        config: &AuthConfig,
         refresh_token: &str,
-        dpop_proof: Option<&str>,
-    ) -> Result<Authentication, GatewayError> {
-        let refreshed = self.auth_service.refresh_session(config, refresh_token, dpop_proof).await;
-        let refreshed = refreshed.map_err(|err| match err.resolve() {
-            ophan_auth::Error::Transport(_) | ophan_auth::Error::ProviderStatus(_) => GatewayError::from(StatusCode::BAD_GATEWAY),
-            ophan_auth::Error::Serialization(_) | ophan_auth::Error::InvalidDiscovery(_) => {
-                GatewayError::explain(ErrorKind::BadGateway, "invalid response from identity provider")
-            },
-            ophan_auth::Error::RefreshBusy => {
-                GatewayError::explain(ErrorKind::ServiceUnavailable, "token refresh temporarily unavailable")
-            },
-            ophan_auth::Error::RefreshRejected => auth_error_to_gateway(err),
-            _ => GatewayError::from(StatusCode::UNAUTHORIZED),
-        })?;
+        principal: Option<IpAddr>,
+    ) -> Result<Authentication, Refusal> {
+        match self.auth_service.refresh_session_for(&config.client, refresh_token, principal).await {
+            Ok(refreshed) => Ok(Self::refreshed(refreshed)),
+            Err(err) => Err(Refusal::refresh(err)),
+        }
+    }
 
+    /// Refreshes a DPoP session whose access token expired. Without the proof for the token
+    /// endpoint, the client is told where to sign it (`refresh_htu`) and asked to retry.
+    async fn refresh_dpop_session(
+        &self,
+        request: &RequestParts,
+        scheme: &str,
+        config: &AuthConfig,
+        tokens: &RequestTokens<'_>,
+        refresh_token: &str,
+        expired: ophan_auth::Error,
+        principal: Option<IpAddr>,
+    ) -> Result<Authentication, Refusal> {
+        let Some(access_token) = tokens.access_token.filter(|_| expired.is_expired()) else {
+            return Err(Refusal::auth(config, tokens, &expired, None));
+        };
+
+        let token_endpoint = match self.auth_service.token_endpoint(&config.client).await {
+            Ok(endpoint) => endpoint,
+            Err(err) => return Err(Refusal::refresh(err)),
+        };
+
+        let Some(refresh_proof) = tokens.dpop_refresh_proof else {
+            return Err(Refusal::auth(config, tokens, &expired, Some(&token_endpoint)));
+        };
+
+        let refresh = DpopRefresh {
+            access_token,
+            request: Self::proof_context(request, scheme, tokens),
+            refresh_proof,
+            refresh_token,
+        };
+
+        match self.auth_service.refresh_dpop_session_for(&config.client, refresh, principal).await {
+            Ok(refreshed) => Ok(Self::refreshed(refreshed)),
+            Err(err) if err.dpop_nonce().is_some() || err.is_provider_proof_rejection() => {
+                Err(Refusal::auth(config, tokens, &err, Some(&token_endpoint)))
+            },
+            Err(err) if err.status_code() == 401 => Err(Refusal::auth(config, tokens, &err, None)),
+            Err(err) => Err(Refusal::refresh(err)),
+        }
+    }
+
+    fn refreshed(refreshed: ophan_auth::Refreshed<'static, Claims>) -> Authentication {
         let lifetime = |seconds: u64| (seconds > 0).then(|| Duration::from_secs(seconds));
 
-        Ok(Authentication {
+        Authentication {
             claims: refreshed.claims,
             refresh: Some(RefreshedTokens {
                 access_token: refreshed.response.access_token.into_owned(),
@@ -291,11 +359,11 @@ impl AuthMiddleware {
                 expires_in: lifetime(refreshed.response.expires_in),
                 refresh_expires_in: refreshed.response.refresh_expires_in.and_then(lifetime),
             }),
-        })
+        }
     }
 
     fn extract_request_tokens<'a>(headers: &'a HeaderMap, uri: &'a Uri, config: &AuthConfig) -> RequestTokens<'a> {
-        let (access_token, access_token_type) = Self::match_source_with_type(headers, uri, &config.sources);
+        let (access_token, scheme) = Self::match_source_scheme(headers, uri, &config.sources);
 
         let mut refresh_token = None;
         if config.client.oauth_client.as_ref().is_some_and(|c| c.refresh_flow_enabled)
@@ -304,13 +372,29 @@ impl AuthMiddleware {
             refresh_token = Self::match_source(headers, uri, std::slice::from_ref(sources));
         }
 
+        let dpop_enabled = config.client.dpop_policy != DpopPolicy::Disabled;
         let dpop_proof = match &config.dpop_source {
             Some(source) => Self::match_source(headers, uri, std::slice::from_ref(source)),
-            None if config.client.dpop_policy == DpopPolicy::Disabled => None,
-            None => Self::single_header_value(headers, &DPOP_HEADER),
+            None if dpop_enabled => Self::single_header_value(headers, &DPOP_HEADER),
+            None => None,
         };
+        let dpop_refresh_proof = dpop_enabled.then(|| Self::single_header_value(headers, &config.dpop_refresh_header)).flatten();
 
-        RequestTokens { access_token, access_token_type, refresh_token, dpop_proof }
+        // A source without a scheme (a cookie, a query parameter, a custom header) carries a
+        // DPoP token when the request comes with a proof.
+        let access_token_type = scheme.unwrap_or(if dpop_enabled && dpop_proof.is_some() {
+            TokenType::DPoP
+        } else {
+            TokenType::Bearer
+        });
+
+        RequestTokens {
+            access_token,
+            access_token_type,
+            refresh_token,
+            dpop_proof,
+            dpop_refresh_proof,
+        }
     }
 
     fn match_source<'a>(headers: &'a HeaderMap, uri: &'a Uri, sources: &[TokenSource]) -> Option<&'a str> {
@@ -320,11 +404,22 @@ impl AuthMiddleware {
     /// Match a token source and also detect the token type from the Authorization header scheme.
     /// RFC 6750 §2.1: "Bearer" / RFC 9449 §4.1: "DPoP"
     fn match_source_with_type<'a>(headers: &'a HeaderMap, uri: &'a Uri, sources: &[TokenSource]) -> (Option<&'a str>, TokenType) {
+        let (token, scheme) = Self::match_source_scheme(headers, uri, sources);
+        (token, scheme.unwrap_or(TokenType::Bearer))
+    }
+
+    /// Match a token source, with the token type its scheme names: `None` when the source
+    /// carries no `Bearer` or `DPoP` scheme.
+    fn match_source_scheme<'a>(
+        headers: &'a HeaderMap,
+        uri: &'a Uri,
+        sources: &[TokenSource],
+    ) -> (Option<&'a str>, Option<TokenType>) {
         for source in sources {
             let (token, token_type) = match source {
                 TokenSource::Header { name, prefix } => match headers.get(name).and_then(|v| v.to_str().ok()) {
                     Some(value) => Self::match_header_value(name, value, prefix.as_deref()),
-                    None => (None, TokenType::Bearer),
+                    None => (None, None),
                 },
 
                 TokenSource::QueryParam { name, prefix } => {
@@ -334,12 +429,12 @@ impl AuthMiddleware {
                             (k == name).then(|| strip_prefix(v, prefix.as_deref())).flatten()
                         })
                     });
-                    (tok, TokenType::Bearer)
+                    (tok, None)
                 },
 
                 TokenSource::Cookie { name, prefix } => (
                     Self::find_cookie(headers, name).and_then(|v| strip_prefix(v, prefix.as_deref())),
-                    TokenType::Bearer,
+                    None,
                 ),
             };
 
@@ -348,7 +443,7 @@ impl AuthMiddleware {
             }
         }
 
-        (None, TokenType::Bearer)
+        (None, None)
     }
 }
 
@@ -358,6 +453,54 @@ pub struct RequestTokens<'a> {
     pub access_token_type: TokenType,
     pub refresh_token: Option<&'a str>,
     pub dpop_proof: Option<&'a str>,
+    /// Proof for the token endpoint, to refresh an expired DPoP session.
+    pub dpop_refresh_proof: Option<&'a str>,
+}
+
+/// Why a request was refused, and the `WWW-Authenticate` challenge of a `401`.
+struct Refusal {
+    error: GatewayError,
+    challenge: Option<AuthChallenge>,
+}
+
+impl Refusal {
+    /// A refused credential. The challenge is `DPoP` when the request presented a DPoP token
+    /// or the policy requires one, and names `refresh_htu` when the client may refresh.
+    fn auth(config: &AuthConfig, tokens: &RequestTokens, err: &ophan_auth::Error, refresh_htu: Option<&str>) -> Self {
+        let error = auth_error_to_gateway(err);
+        if err.status_code() != 401 {
+            return Self { error, challenge: None };
+        }
+
+        let policy = &config.client.dpop_policy;
+        let dpop = !policy.is_disabled() && (tokens.access_token_type == TokenType::DPoP || *policy == DpopPolicy::Required);
+        let challenge = if dpop {
+            AuthChallenge::dpop(err.challenge_error(), refresh_htu, err.dpop_nonce())
+        } else {
+            AuthChallenge::bearer(err.challenge_error())
+        };
+
+        Self { error, challenge: Some(challenge) }
+    }
+
+    /// A failed refresh: the provider could not be reached, refused the refresh token, or too
+    /// many refreshes are in flight.
+    fn refresh(err: ophan_auth::Error) -> Self {
+        let error = match err.resolve() {
+            ophan_auth::Error::Transport(_) | ophan_auth::Error::ProviderStatus(_) => GatewayError::from(StatusCode::BAD_GATEWAY),
+            ophan_auth::Error::Serialization(_) | ophan_auth::Error::InvalidDiscovery(_) => {
+                GatewayError::explain(ErrorKind::BadGateway, "invalid response from identity provider")
+            },
+            ophan_auth::Error::RefreshBusy => {
+                GatewayError::explain(ErrorKind::ServiceUnavailable, "token refresh temporarily unavailable")
+            },
+            ophan_auth::Error::RefreshRejected => auth_error_to_gateway(&err),
+            _ => GatewayError::from(StatusCode::UNAUTHORIZED),
+        };
+        let challenge = (error.kind == ErrorKind::Unauthorized).then(|| AuthChallenge::bearer(err.challenge_error()));
+
+        Self { error, challenge }
+    }
 }
 
 impl AuthMiddleware {
@@ -374,32 +517,37 @@ impl AuthMiddleware {
         (!credentials.is_empty()).then_some((scheme, credentials))
     }
 
+    /// The token type an authentication scheme names; `None` for any other scheme, such as a
+    /// custom prefix.
     #[inline]
-    fn token_type_for_scheme(scheme: &str) -> TokenType {
+    fn token_type_for_scheme(scheme: &str) -> Option<TokenType> {
         if scheme.eq_ignore_ascii_case("DPoP") {
-            TokenType::DPoP
+            Some(TokenType::DPoP)
+        } else if scheme.eq_ignore_ascii_case("Bearer") {
+            Some(TokenType::Bearer)
         } else {
-            TokenType::Bearer
+            None
         }
     }
 
-    fn match_header_value<'a>(name: &HeaderName, value: &'a str, prefix: Option<&str>) -> (Option<&'a str>, TokenType) {
+    fn match_header_value<'a>(name: &HeaderName, value: &'a str, prefix: Option<&str>) -> (Option<&'a str>, Option<TokenType>) {
         match prefix.map(|p| p.trim_matches(Self::is_auth_whitespace)).filter(|p| !p.is_empty()) {
             Some(expected) => match Self::split_auth_scheme(value) {
                 Some((scheme, credentials)) if scheme.eq_ignore_ascii_case(expected) => {
                     (Some(credentials), Self::token_type_for_scheme(expected))
                 },
-                _ => (None, TokenType::Bearer),
+                _ => (None, None),
             },
 
             None if name == header::AUTHORIZATION => match Self::split_auth_scheme(value) {
-                Some((scheme, credentials)) if scheme.eq_ignore_ascii_case("DPoP") => (Some(credentials), TokenType::DPoP),
-                Some((scheme, credentials)) if scheme.eq_ignore_ascii_case("Bearer") => (Some(credentials), TokenType::Bearer),
-                Some(_) => (None, TokenType::Bearer),
-                None => (Some(value.trim_matches(Self::is_auth_whitespace)), TokenType::Bearer),
+                Some((scheme, credentials)) => match Self::token_type_for_scheme(scheme) {
+                    Some(token_type) => (Some(credentials), Some(token_type)),
+                    None => (None, None),
+                },
+                None => (Some(value.trim_matches(Self::is_auth_whitespace)), None),
             },
 
-            None => (Some(value.trim_matches(Self::is_auth_whitespace)), TokenType::Bearer),
+            None => (Some(value.trim_matches(Self::is_auth_whitespace)), None),
         }
     }
 
@@ -454,7 +602,7 @@ fn strip_prefix<'a>(value: &'a str, prefix: Option<&str>) -> Option<&'a str> {
 /// Convert an authentication error into a GatewayError with appropriate status code
 /// and explanation message. Used to deduplicate error handling in authenticate_request.
 #[inline]
-fn auth_error_to_gateway(err: ophan_auth::Error) -> GatewayError {
+fn auth_error_to_gateway(err: &ophan_auth::Error) -> GatewayError {
     let explanation: &'static str = err.log_and_explain();
     GatewayError::explain(StatusCode::from_u16(err.status_code()).unwrap().into(), explanation)
 }
@@ -513,6 +661,7 @@ mod tests {
             sources: Box::new([TokenSource::bearer()]),
             refresh_sources: Some(TokenSource::refresh()),
             dpop_source: None,
+            dpop_refresh_header: DEFAULT_DPOP_REFRESH_HEADER,
             inject_access_token_into: Box::new([TokenDestination::cookie("access")]),
             inject_refresh_token_into: Box::new([TokenDestination::cookie("refresh")]),
             token_ttl: None,
@@ -551,6 +700,25 @@ mod tests {
         );
         assert_eq!(token, Some("dpop-token"));
         assert_eq!(kind, TokenType::DPoP);
+    }
+
+    #[test]
+    fn default_sources_read_both_schemes_and_nothing_else() {
+        let request_uri = uri("/");
+        let defaults = TokenSource::defaults();
+
+        for (value, expected) in [
+            ("Bearer bearer-token", (Some("bearer-token"), TokenType::Bearer)),
+            ("bearer  bearer-token", (Some("bearer-token"), TokenType::Bearer)),
+            ("DPoP dpop-token", (Some("dpop-token"), TokenType::DPoP)),
+            ("dpop dpop-token", (Some("dpop-token"), TokenType::DPoP)),
+            ("Basic dXNlcjpwYXNz", (None, TokenType::Bearer)),
+            ("raw-token-without-scheme", (None, TokenType::Bearer)),
+        ] {
+            let headers = authorization(value);
+            let detected = AuthMiddleware::match_source_with_type(&headers, &request_uri, &defaults);
+            assert_eq!(detected, expected, "value: {value:?}");
+        }
     }
 
     #[test]
@@ -649,6 +817,119 @@ mod tests {
         headers.insert(DPOP_HEADER, HeaderValue::from_static("proof"));
         let tokens = AuthMiddleware::extract_request_tokens(&headers, &root, &config);
         assert_eq!(tokens.dpop_proof, None);
+    }
+
+    #[test]
+    fn a_source_without_a_scheme_carries_a_dpop_token_when_a_proof_comes_with_it() {
+        let root = uri("/");
+        let mut config = auth_config();
+        config.sources = Box::new([TokenSource::Cookie { name: "session".into(), prefix: None }]);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_static("session=token"));
+        let tokens = AuthMiddleware::extract_request_tokens(&headers, &root, &config);
+        assert_eq!(
+            (tokens.access_token, tokens.access_token_type),
+            (Some("token"), TokenType::Bearer)
+        );
+
+        headers.insert(DPOP_HEADER, HeaderValue::from_static("proof"));
+        let tokens = AuthMiddleware::extract_request_tokens(&headers, &root, &config);
+        assert_eq!(
+            (tokens.access_token, tokens.access_token_type),
+            (Some("token"), TokenType::DPoP)
+        );
+
+        config.sources = Box::new([TokenSource::Header {
+            name: HeaderName::from_static("x-token"),
+            prefix: Some("ApiKey ".into()),
+        }]);
+        headers.insert("x-token", HeaderValue::from_static("ApiKey token"));
+        let tokens = AuthMiddleware::extract_request_tokens(&headers, &root, &config);
+        assert_eq!(
+            (tokens.access_token, tokens.access_token_type),
+            (Some("token"), TokenType::DPoP)
+        );
+
+        config.client.dpop_policy = DpopPolicy::Disabled;
+        let tokens = AuthMiddleware::extract_request_tokens(&headers, &root, &config);
+        assert_eq!(tokens.access_token_type, TokenType::Bearer);
+    }
+
+    #[test]
+    fn an_explicit_bearer_scheme_is_never_upgraded_to_dpop() {
+        let mut headers = authorization("Bearer token");
+        headers.insert(DPOP_HEADER, HeaderValue::from_static("proof"));
+        let (root, config) = (uri("/"), auth_config());
+        let tokens = AuthMiddleware::extract_request_tokens(&headers, &root, &config);
+        assert_eq!(tokens.access_token_type, TokenType::Bearer);
+    }
+
+    #[test]
+    fn the_refresh_proof_is_read_from_the_configured_header() {
+        let root = uri("/");
+        let mut config = auth_config();
+        let mut headers = authorization("DPoP token");
+        headers.insert(DEFAULT_DPOP_REFRESH_HEADER, HeaderValue::from_static("refresh-proof"));
+        assert_eq!(
+            AuthMiddleware::extract_request_tokens(&headers, &root, &config).dpop_refresh_proof,
+            Some("refresh-proof")
+        );
+
+        config.dpop_refresh_header = HeaderName::from_static("x-refresh-proof");
+        assert_eq!(
+            AuthMiddleware::extract_request_tokens(&headers, &root, &config).dpop_refresh_proof,
+            None
+        );
+        headers.insert("x-refresh-proof", HeaderValue::from_static("custom"));
+        assert_eq!(
+            AuthMiddleware::extract_request_tokens(&headers, &root, &config).dpop_refresh_proof,
+            Some("custom")
+        );
+
+        config.client.dpop_policy = DpopPolicy::Disabled;
+        assert_eq!(
+            AuthMiddleware::extract_request_tokens(&headers, &root, &config).dpop_refresh_proof,
+            None
+        );
+    }
+
+    #[test]
+    fn refusals_challenge_with_the_scheme_of_the_request() {
+        fn www_authenticate(refusal: &Refusal) -> String {
+            let mut response = ResponseParts::build(401, None).unwrap();
+            refusal.challenge.as_ref().unwrap().apply(&mut response);
+            response.headers.get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap().to_owned()
+        }
+        fn refuse(config: &AuthConfig, headers: &HeaderMap, err: &ophan_auth::Error, refresh_htu: Option<&str>) -> Refusal {
+            let root = uri("/");
+            let tokens = AuthMiddleware::extract_request_tokens(headers, &root, config);
+            Refusal::auth(config, &tokens, err, refresh_htu)
+        }
+
+        let mut config = auth_config();
+        config.sources = TokenSource::defaults();
+        let empty = HeaderMap::new();
+        let bearer = authorization("Bearer token");
+        let dpop = authorization("DPoP token");
+        let missing = ophan_auth::Error::MissingToken;
+        let refused = ophan_auth::Error::KeyNotFound("kid".into());
+
+        assert_eq!(www_authenticate(&refuse(&config, &empty, &missing, None)), "Bearer");
+        assert_eq!(
+            www_authenticate(&refuse(&config, &bearer, &refused, None)),
+            r#"Bearer error="invalid_token""#
+        );
+
+        let challenge = www_authenticate(&refuse(&config, &dpop, &refused, Some("https://idp/token")));
+        assert!(challenge.starts_with(r#"DPoP error="invalid_token", algs=""#), "{challenge}");
+        assert!(challenge.ends_with(r#"refresh_htu="https://idp/token""#), "{challenge}");
+
+        config.client.dpop_policy = DpopPolicy::Required;
+        assert!(www_authenticate(&refuse(&config, &empty, &missing, None)).starts_with("DPoP algs="));
+
+        let forbidden = refuse(&config, &bearer, &ophan_auth::Error::RefreshFlowDisabled, None);
+        assert!(forbidden.challenge.is_none(), "only a 401 carries a challenge");
     }
 
     #[test]

@@ -150,20 +150,24 @@ impl Upgrade {
         ))
     }
 
-    /// `ophan_upgrade.sock` next to the PID file, or a stable path in the temp dir when that
-    /// path does not fit in a Unix socket address. Old and new processes derive the same path.
-    pub fn socket_path(run_dir: PathBuf) -> PathBuf {
+    /// `ophan_upgrade.sock` next to the PID file. If that path does not fit in a Unix
+    /// socket address, the upgrade is refused instead of falling back to the temp dir:
+    /// a deterministic socket in a sticky world-writable directory lets an unprivileged
+    /// local user pre-hold the path (the upgrade child cannot unlink another user's
+    /// file) and receive the old process's listener fds during the handover.
+    /// Old and new processes derive the same path (or fail the same way).
+    pub fn socket_path(run_dir: PathBuf) -> Result<PathBuf, String> {
         let path = run_dir.join("ophan_upgrade.sock");
 
-        if path.as_os_str().len() < Self::MAX_SOCKET_PATH {
-            return path;
+        if path.as_os_str().len() >= Self::MAX_SOCKET_PATH {
+            return Err(format!(
+                "pid file directory {:?} is too long for the upgrade socket path ({} bytes max); shorten --pid-file/config pid so zero-downtime upgrade can bind inside the runtime directory",
+                run_dir,
+                Self::MAX_SOCKET_PATH
+            ));
         }
 
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::new();
-        run_dir.hash(&mut hasher);
-
-        std::env::temp_dir().join(format!("ophan-upgrade-{:016x}.sock", hasher.finish()))
+        Ok(path)
     }
 }
 

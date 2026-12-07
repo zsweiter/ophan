@@ -187,15 +187,17 @@ The `sources` block defines where the access token is read from, in order:
 | `cookie` | `name`, `prefix` |
 | `query`  | `name`, `prefix` |
 
-With no `sources` block, the token is read from `Authorization` with the `Bearer` scheme. For [DPoP](/dpop), declare `header { name = "Authorization" }` without a prefix, which accepts both `DPoP` and `Bearer`.
+With no `sources` block, the token is read from `Authorization` with the `Bearer` or the `DPoP` scheme, and [`dpop_proof`](/dpop) decides which of them is accepted. A value without a scheme is not read.
+
+`prefix` is removed from the value before the token is validated, so it can be an authentication scheme (`Bearer `) or any other marker (`ApiKey `). The token type follows the scheme: `DPoP` for `DPoP`, `Bearer` for `Bearer`. A token read without one of those schemes, from a cookie, a query parameter or a header with another prefix, is a DPoP token when the request carries a `DPoP` proof, and a Bearer token otherwise.
 
 ## Refresh Tokens
 
 Access tokens are short-lived on purpose. With a `refresh` block, Ophan renews them itself, so clients don't have to handle the expiry.
 
-The `refresh` block is for Bearer sessions. DPoP-bound tokens are refreshed by the client, which holds the key: see [DPoP](/dpop#refresh-tokens).
+A DPoP session is refreshed the same way, with one more step: the gateway answers `401` with the token endpoint in the challenge (`refresh_htu`), and the client repeats the request with a proof for that endpoint in `DPoP-Refresh`. See [DPoP](/dpop#refresh-tokens).
 
-When a request arrives:
+For a Bearer session, when a request arrives:
 
 1. If the access token is valid, the request goes through as usual.
 2. If the access token is missing, expired or has an invalid signature, and the request carries a refresh token, Ophan sends it to the token endpoint (`grant_type=refresh_token`, with `client_id` and, if set, `client_secret`).
@@ -216,12 +218,13 @@ policy auth "session" {
 }
 ```
 
-The block turns the refresh flow on. Both of its other fields are optional:
+The block turns the refresh flow on. Its other fields are optional:
 
 | Field      | Default                                                                                                                                                    |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`  | `true`; `false` keeps the block but turns the flow off                                                                                                     |
 | `endpoint` | the `token_endpoint` of the discovery document: the `oidc` mode's `discovery_url`, or `<issuer>/.well-known/openid-configuration` with `jwks` and `static` |
+| `dpop_header` | `DPoP-Refresh`: the request header that carries the client's proof for the token endpoint when a [DPoP](/dpop#refresh-tokens) session is refreshed |
 
 A `refresh` block without `client_id` is a configuration error. `refresh.sources` takes a single source.
 

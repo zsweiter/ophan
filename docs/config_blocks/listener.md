@@ -42,8 +42,10 @@ listeners {
             # Optional
             versions = ["TLS1.2","TLS1.3"]
 
-            # Optional
-            client_auth = "optional"
+            # Optional: "required" (default when client_ca is set) or "none".
+            # "optional" is not supported by the TLS backend yet and is rejected:
+            # it cannot validate presented certificates without requesting them.
+            client_auth = "required"
             client_ca = "/etc/certs/ca.pem"
 
             # Optional (planned)

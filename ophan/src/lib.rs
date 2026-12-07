@@ -126,7 +126,7 @@ fn upgrade_setup(pid_file: Option<String>) -> Result<(String, bool, Option<std::
         std::fs::create_dir_all(dir).map_err(|e| format!("failed to create pid directory '{}': {e}", dir.display()))?;
     }
 
-    let upgrade_sock = Upgrade::socket_path(run_dir.unwrap_or_else(|| std::path::PathBuf::from(".")));
+    let upgrade_sock = Upgrade::socket_path(run_dir.unwrap_or_else(|| std::path::PathBuf::from(".")))?;
     Ok((
         upgrade_sock.to_string_lossy().into_owned(),
         Upgrade::is_child(),

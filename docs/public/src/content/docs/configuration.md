@@ -187,7 +187,7 @@ listeners {
             cert        = "/etc/certs/public.pem"
             key         = "/etc/certs/private.key"
             versions    = ["TLS1.2", "TLS1.3"]
-            client_auth = "optional"        # mTLS
+            client_auth = "required"   # mTLS ("optional" is rejected: see listener docs)
             client_ca   = "/etc/certs/ca.pem"
             ciphers     = ["TLS_AES_256_GCM_SHA384"]   # planned
         }

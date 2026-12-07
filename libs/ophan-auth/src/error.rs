@@ -21,6 +21,8 @@ pub enum Error {
     RefreshRejected,
     /// The OIDC discovery document is inconsistent with the configuration.
     InvalidDiscovery(String),
+    /// The provider wants a DPoP proof with this nonce (`use_dpop_nonce`, RFC 9449 §8).
+    DpopNonce(String),
 
     Dpop(DpopError),
 
@@ -48,6 +50,10 @@ pub enum DpopError {
     Replayed,
     /// Too many live proofs are recorded to detect replays.
     ReplayCacheFull,
+    /// The provider refused the DPoP proof of a token request (`invalid_dpop_proof`).
+    ProviderRejectedProof,
+    /// A refreshed token is not bound to the key of the client that asked for it.
+    RefreshedTokenUnbound,
 }
 
 impl fmt::Display for Error {
@@ -75,6 +81,7 @@ impl fmt::Display for Error {
             Self::RefreshFlowDisabled => write!(f, "Token refresh flow is disabled by configuration for this client"),
             Self::ProviderStatus(s) => write!(f, "The Identity Provider did not return a valid HTTP success status: {s}"),
             Self::RefreshRejected => write!(f, "The Identity Provider rejected the refresh token (invalid_grant)"),
+            Self::DpopNonce(_) => write!(f, "The Identity Provider requires a DPoP nonce (use_dpop_nonce)"),
             Self::Dpop(e) => write!(f, "{e}"),
         }
     }
@@ -97,6 +104,8 @@ impl fmt::Display for DpopError {
             Self::BoundTokenAsBearer => write!(f, "DPoP-bound token presented with the Bearer scheme"),
             Self::Replayed => write!(f, "DPoP proof jti was already used"),
             Self::ReplayCacheFull => write!(f, "DPoP replay cache is full"),
+            Self::ProviderRejectedProof => write!(f, "The Identity Provider rejected the DPoP proof (invalid_dpop_proof)"),
+            Self::RefreshedTokenUnbound => write!(f, "The refreshed token is not bound to the client's DPoP key"),
         }
     }
 }
@@ -160,11 +169,51 @@ impl Error {
             Self::Dpop(_) => 401,
             Self::ClientNotConfigured => 404,
             Self::RefreshFlowDisabled => 403,
-            Self::RefreshRejected => 401,
+            Self::RefreshRejected | Self::DpopNonce(_) => 401,
             Self::RefreshBusy => 503,
             Self::Transport(_) | Self::ProviderStatus(_) | Self::InvalidDiscovery(_) => 502,
             _ => 500,
         }
+    }
+
+    /// The `error` of the `WWW-Authenticate` challenge of a 401 (RFC 6750 §3.1, RFC 9449 §7.1),
+    /// `None` when the request carried no credentials.
+    pub fn challenge_error(&self) -> Option<&'static str> {
+        match self.resolve() {
+            Self::MissingToken => None,
+            Self::DpopNonce(_) => Some("use_dpop_nonce"),
+            Self::Dpop(
+                DpopError::InvalidFormat
+                | DpopError::InvalidType
+                | DpopError::ThumbprintMismatch
+                | DpopError::AthMismatch
+                | DpopError::HtmMismatch
+                | DpopError::HtuMismatch
+                | DpopError::NonceMismatch
+                | DpopError::ProofRequired
+                | DpopError::Replayed
+                | DpopError::ProviderRejectedProof,
+            ) => Some("invalid_dpop_proof"),
+            _ => Some("invalid_token"),
+        }
+    }
+
+    /// The nonce a provider asked a DPoP proof to carry, from [`Error::DpopNonce`].
+    pub fn dpop_nonce(&self) -> Option<&str> {
+        match self.resolve() {
+            Self::DpopNonce(nonce) => Some(nonce),
+            _ => None,
+        }
+    }
+
+    /// The provider refused the DPoP proof of a token request; a new proof may pass.
+    pub fn is_provider_proof_rejection(&self) -> bool {
+        matches!(self.resolve(), Self::Dpop(DpopError::ProviderRejectedProof))
+    }
+
+    /// An access token whose only fault is that it expired.
+    pub fn is_expired(&self) -> bool {
+        matches!(self.resolve(), Self::InvalidToken(err) if matches!(err.kind(), jsonwebtoken::errors::ErrorKind::ExpiredSignature))
     }
 
     /// RFC 6750 §3: Return the appropriate WWW-Authenticate challenge for 401 responses.
@@ -219,6 +268,18 @@ impl Error {
             Self::Dpop(DpopError::Replayed) => {
                 tracing::warn!("DPoP proof replay detected: {}", self);
                 "DPoP proof was already used"
+            },
+            Self::Dpop(DpopError::ProviderRejectedProof) => {
+                tracing::warn!("{}", self);
+                "DPoP proof rejected by the identity provider"
+            },
+            Self::Dpop(DpopError::RefreshedTokenUnbound) => {
+                tracing::error!("{}", self);
+                "refreshed token is not bound to the client key"
+            },
+            Self::DpopNonce(_) => {
+                tracing::info!("{}", self);
+                "DPoP nonce required"
             },
             Self::Dpop(DpopError::ReplayCacheFull) => {
                 tracing::error!("{}", self);

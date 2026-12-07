@@ -188,7 +188,7 @@ def test_sigterm_drains_in_flight_requests(upstream, start):
     assert ophan.process.wait(15) == 0
 
 
-def test_drain_delay_reports_not_ready_and_closes_keep_alive(upstream, start):
+def test_drain_delay_reports_not_ready_and_closes_keep_alive(upstream, start, probe):
     """During drain_delay /readyz is 503 and responses carry Connection: close, but traffic is still served."""
     api = upstream("api")
     ophan = start(Setup(routes(api, "/*"), master='shutdown { drain_delay = "3s"  timeout = "1s" }'))
@@ -199,6 +199,8 @@ def test_drain_delay_reports_not_ready_and_closes_keep_alive(upstream, start):
         time.sleep(0.3)
         assert Request.get("/readyz").send(ophan.admin).status == 503
         assert Request.get("/livez").send(ophan.admin).status == 200
+        assert probe(ophan.dir / "master.conf").returncode == 1, "ophan --probe passed while draining"
+        assert probe(ophan.dir / "master.conf", "live").returncode == 0
         response = conn.send(Request.get("/b").keep_alive())
         assert response.status == 200
         assert (response.header("connection") or "").lower() == "close"

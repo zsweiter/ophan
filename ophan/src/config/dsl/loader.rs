@@ -4,13 +4,25 @@ use std::{fs, io};
 use ahash::AHashMap;
 use flatkit::str::ImmerStr;
 
-use crate::config::domain::OphanConfig;
-use crate::config::dsl::compile::compile;
+use crate::config::domain::{AdminConfig, OphanConfig};
+use crate::config::dsl::compile::{compile, compile_master_admin};
 
 use super::blocks::RawConfig;
 use super::errors::ConfigError;
 use super::parser::{parse_raw_gateway, parse_raw_master};
 use super::{ConfigFileTracker, get_config_path, read_config_file};
+
+/// Reads the `admin` block of the master file, without the gateways it includes.
+pub fn load_admin() -> Result<Option<AdminConfig>, ConfigError> {
+    let config_root = get_config_path();
+    let master_str = read_config_file(config_root).map_err(|e| e.with_file(config_root))?;
+    let master = parse_raw_master(&master_str).map_err(|e| e.with_file(config_root.display().to_string()))?;
+
+    compile_master_admin(&master).map_err(|errors| {
+        let msg = errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ");
+        ConfigError::validation("COMPILE", msg).with_file(config_root)
+    })
+}
 
 pub fn load_config() -> Result<OphanConfig, ConfigError> {
     let config_root = get_config_path(); // This is master config end in *.conf

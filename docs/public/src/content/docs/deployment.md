@@ -114,9 +114,9 @@ master "ophan" {
   `docker stop -t` (or `stop_grace_period`) when you raise these values.
 - Configuration files are checked every 10 seconds and applied without a signal.
 
-The image declares `HEALTHCHECK --interval=5m --timeout=3s --start-period=30s
---start-interval=1s CMD ["httpcheck", "http://localhost:9090/readyz"]`, using the static
-`httpcheck` binary of microcheck. During the first 30 seconds it checks every second, so the
+The binary is at `/bin/ophan` and the image declares `HEALTHCHECK --interval=5m --timeout=3s
+--start-period=30s --start-interval=1s CMD ["ophan", "--probe"]`: the same binary asks the
+ready probe of the running instance, so the image needs no HTTP client. During the first 30 seconds it checks every second, so the
 container is `healthy` about a second after it starts instead of after the first 5 minute
 interval (`--start-interval` needs Docker Engine 25 or later; older engines wait for the
 interval). See
@@ -180,7 +180,7 @@ spec:
         runAsUser: 65532
     containers:
         - name: ophan
-          image: ghcr.io/zsweiter/ophan:0.2.0
+          image: ghcr.io/zsweiter/ophan:0.2.1
           args: ["-c", "/etc/ophan/master.conf"]
           ports:
               - { name: http, containerPort: 8080 }
@@ -228,11 +228,11 @@ old one to drain. See
 ```yaml
 services:
     ophan:
-        image: ghcr.io/zsweiter/ophan:0.2.0
+        image: ghcr.io/zsweiter/ophan:0.2.1
         ports:
             - { target: 8080, published: 80, protocol: tcp, mode: ingress }
         healthcheck:
-            test: ["CMD", "httpcheck", "http://localhost:9090/readyz"]
+            test: ["CMD", "ophan", "--probe"]
             interval: 5s
             timeout: 3s
             retries: 3
@@ -303,7 +303,8 @@ listeners {
 ```
 
 A Unix socket has no peer address, so `real_ip_header` is required and always read: a
-request without it gets `400`. `permissions` is the mode of the socket file; `0660` lets the
+request without it gets `400`. `permissions` is the mode of the socket file and is
+required for unix listeners (omitting it is a config error); `0660` lets the
 owner and its group connect. `firewall` does not apply to sockets.
 
 `/etc/cloudflared/config.yml`:

@@ -755,6 +755,7 @@ pub enum RawTokenSource<'a> {
 pub struct RawRefreshConfig<'a> {
     pub enabled: Option<bool>,
     pub endpoint: Option<&'a str>,
+    pub dpop_header: Option<&'a str>,
     pub sources: Option<RawTokenSource<'a>>,
     pub inject: Option<RawInjectConfig<'a>>,
 }

@@ -69,8 +69,7 @@ RUN mkdir -p /rootfs/etc/ophan /rootfs/usr/share/ophan /rootfs/var/www /rootfs/r
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-COPY --from=builder /ophan /usr/local/bin/ophan
-COPY --from=ghcr.io/tarampampam/microcheck:1 /bin/httpcheck /bin/httpcheck
+COPY --from=builder /ophan /bin/ophan
 COPY --from=builder /rootfs/usr/share/ophan /usr/share/ophan
 COPY --from=builder --chown=65532:65532 /rootfs/etc/ophan /etc/ophan
 COPY --from=builder --chown=65532:65532 /rootfs/var/www /var/www
@@ -85,6 +84,6 @@ VOLUME ["/etc/ophan", "/var/www", "/run/ophan"]
 
 EXPOSE 80 9090
 
-HEALTHCHECK --interval=5m --timeout=3s --start-period=30s --start-interval=1s CMD ["httpcheck", "http://localhost:9090/readyz"]
+HEALTHCHECK --interval=5m --timeout=3s --start-period=30s --start-interval=1s CMD ["ophan", "--probe"]
 
-ENTRYPOINT ["/usr/local/bin/ophan"]
+ENTRYPOINT ["/bin/ophan"]

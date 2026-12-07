@@ -1,4 +1,4 @@
-use flatkit::matchers::PathMatcherSet;
+use flatkit::matchers::{MatchOutcome, PathMatcherSet};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -68,7 +68,12 @@ impl ServeConfig {
 
     #[inline(always)]
     pub fn is_blacklisted<P: AsRef<Path>>(&self, path: P) -> bool {
-        self.skip_patterns.as_ref().is_some_and(|p| p.matches(path.as_ref().as_os_str().as_encoded_bytes()))
+        // Fail closed: an aborted search (matcher frontier exhausted) is treated as
+        // excluded, because a plain `false` would serve or list a file the operator
+        // wrote the exclusion for.
+        self.skip_patterns.as_ref().is_some_and(|p| {
+            matches!(p.check(path.as_ref().as_os_str().as_encoded_bytes()), MatchOutcome::Match | MatchOutcome::Aborted)
+        })
     }
 }
 

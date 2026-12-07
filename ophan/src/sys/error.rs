@@ -15,6 +15,9 @@ pub enum ExitCode {
     #[default]
     Ok,
 
+    /// A probe that does not pass. Container health checks only read `0` and `1`.
+    Unhealthy = 1,
+
     /// The command was used incorrectly, e.g., with the wrong number of
     /// arguments, a bad flag, bad syntax in a parameter, or whatever.
     Usage = 64,
@@ -107,7 +110,7 @@ impl ExitCode {
 impl From<ExitCode> for u8 {
     /// Converts an `ExitCode` into the raw underlying [`u8`] value.
     ///
-    /// The resulting value is `0` or `64..=78`.
+    /// The resulting value is `0`, `1` or `64..=78`.
     ///
     fn from(code: ExitCode) -> Self {
         code as Self
@@ -190,12 +193,13 @@ impl TryFrom<ExitStatus> for ExitCode {
     ///
     /// Returns [`Err`] if any of the following are true:
     ///
-    /// - The exit code is not `0` or `64..=78`.
+    /// - The exit code is not `0`, `1` or `64..=78`.
     /// - The exit code is unknown (e.g., the process was terminated by a
     ///   signal).
     fn try_from(status: ExitStatus) -> Result<Self, Self::Error> {
         match status.code() {
             Some(0) => Ok(Self::Ok),
+            Some(1) => Ok(Self::Unhealthy),
             Some(64) => Ok(Self::Usage),
             Some(65) => Ok(Self::DataErr),
             Some(66) => Ok(Self::NoInput),

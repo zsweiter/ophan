@@ -189,6 +189,8 @@ The refreshed tokens are injected into the response, as headers or cookies, so t
 
 A refresh token rejected by the provider (`invalid_grant`) answers `401`; any other provider failure answers `502`.
 
+An expired DPoP session is refreshed with a proof the client signs for the token endpoint: the gateway answers `401` with `WWW-Authenticate: DPoP ..., refresh_htu="<token endpoint>"`, and the client repeats the request with that proof in `DPoP-Refresh` (`refresh.dpop_header`). The gateway checks that both proofs are signed with the key of the expired token's `cnf.jkt`, sends the proof unchanged to the token endpoint, and requires the new token to be bound to the same key.
+
 ### Path exclusions
 
 `exclude_paths` accepts glob patterns. Matching paths bypass the authentication policy.

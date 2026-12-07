@@ -420,10 +420,26 @@ impl FromStr for IpNet {
                 Ok(IpNet::V4(Ipv4Net { addr: v4, prefix }))
             },
             IpAddr::V6(v6) => {
+                // An IPv4-mapped network must match what the runtime matches: peers
+                // are canonicalized to plain IPv4 before every admission-set lookup
+                // (gateway listener admission, trusted-proxy membership, and the v4
+                // tables of the XDP plan), so a mapped network stored as V6 can never
+                // match a canonicalized peer. Represent the operator's intent in the
+                // same space: '::ffff:a.b.c.d/p' (p >= 96) becomes 'a.b.c.d/(p-96)',
+                // and mapped spellings with a prefix below 96 are ambiguous — reject
+                // them instead of storing a rule that can never fire.
                 let prefix = prefix.unwrap_or(128);
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if prefix < 96 {
+                        return Err(CidrParseError::InvalidPrefixLength { prefix, max: 96 });
+                    }
+                    return Ok(IpNet::V4(Ipv4Net { addr: v4, prefix: prefix - 96 }));
+                }
+
                 if prefix > 128 {
                     return Err(CidrParseError::InvalidPrefixLength { prefix, max: 128 });
                 }
+                
                 Ok(IpNet::V6(Ipv6Net { addr: v6, prefix }))
             },
         }
@@ -523,6 +539,37 @@ mod happy_cases {
         assert!(net.contains("2001:db8::1".parse().unwrap()));
         assert!(net.contains("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
         assert!(!net.contains("2001:db9::".parse().unwrap()));
+    }
+
+    #[test]
+    fn parses_mapped_v4_network_as_ipv4() {
+        // Peers are canonicalized to plain IPv4 before every set lookup, so a
+        // mapped-form rule must be stored in the same space to ever match: the
+        // operator's '::ffff:203.0.113.0/120' is the IPv4-mapped spelling of
+        // '203.0.113.0/24'.
+        let net: IpNet = "::ffff:203.0.113.0/120".parse().unwrap();
+        assert_eq!(net, IpNet::V4(Ipv4Net { addr: "203.0.113.0".parse().unwrap(), prefix: 24 }));
+        assert!(net.contains("203.0.113.5".parse().unwrap()));
+
+        let host: IpNet = "::ffff:10.0.0.1".parse().unwrap();
+        assert_eq!(host, IpNet::V4(Ipv4Net { addr: "10.0.0.1".parse().unwrap(), prefix: 32 }));
+    }
+
+    #[test]
+    fn rejects_mapped_v4_network_with_prefix_below_96() {
+        // Prefixes below /96 are not representable as an IPv4 network and would
+        // otherwise parse into a rule that can never match a canonicalized peer.
+        assert!("::ffff:203.0.113.0/80".parse::<IpNet>().is_err());
+    }
+
+    #[test]
+    fn unmapped_ipv6_networks_stay_ipv6() {
+        // '::' is not an IPv4-mapped address: the all-zeros network must stay V6
+        // (the trusted-proxies guard relies on seeing its /0 prefix).
+        let net: IpNet = "::/0".parse().unwrap();
+        assert!(matches!(net, IpNet::V6(_)));
+        let net: IpNet = "2001:db8::/32".parse().unwrap();
+        assert!(matches!(net, IpNet::V6(_)));
     }
 
     #[test]

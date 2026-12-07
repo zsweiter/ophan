@@ -54,6 +54,30 @@ fn main_entry() -> Result<(), ExitCode> {
             ophan::bootstrap(app.pid_file.clone())
         },
 
+        Some(Command::Probe(probe)) => {
+            use ophan::admin::Probe;
+            use ophan::sys::probe::{PROBE_TIMEOUT, ProbeTarget};
+
+            if let Some(ref cfg) = app.config {
+                apply_config_path(cfg)?;
+            }
+
+            let admin = config::load_admin().map_err(|e| {
+                eprintln!("{e}");
+                ExitCode::Unhealthy
+            })?;
+            let target = ProbeTarget::new(admin.as_ref(), probe.unwrap_or(Probe::Ready)).map_err(|e| {
+                eprintln!("Error: {e}");
+                ExitCode::Unhealthy
+            })?;
+
+            if target.passes(PROBE_TIMEOUT) {
+                Ok(())
+            } else {
+                Err(ExitCode::Unhealthy)
+            }
+        },
+
         Some(Command::Version) => {
             println!("ophan {}", env!("CARGO_PKG_VERSION"));
             Ok(())

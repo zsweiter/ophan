@@ -66,7 +66,8 @@ try {
         }
         Write-Host "✅ Checksum verified"
     } catch {
-        Write-Warning "Checksum verification skipped (no checksum file)"
+        Write-Error "❌ Checksum file unavailable — refusing to install unverified release artifact"
+        exit 1
     }
 
     # Extract

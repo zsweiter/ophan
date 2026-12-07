@@ -267,7 +267,13 @@ impl StaticService {
             }
 
             if reloaded {
-                if !metadata.is_file() {
+                // The second open must describe exactly the file that was just
+                // validated by check_confined above. A mismatch means the path
+                // churned again (or resolved elsewhere) between the reload and
+                // this open — e.g. an intermediate directory component swapped
+                // to an out-of-root symlink — and serving the unvalidated
+                // handle would bypass confinement, so fail closed.
+                if !metadata.is_file() || !object.is_same_file(&metadata) {
                     return Err(Error::forbidden(uri_path));
                 }
                 return Ok((Arc::new(object.with_metadata(metadata)), file));

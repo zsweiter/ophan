@@ -693,6 +693,7 @@ mode "jwks" {
 | ---------- | --------- | ------- |
 | `enabled`  | `Boolean` | `true`  |
 | `endpoint` | `String`  | `token_endpoint` from the discovery document |
+| `dpop_header` | `String` | `DPoP-Refresh`: carries the proof for the token endpoint when a DPoP session is refreshed |
 | `sources`  | `Block`   | —       |
 | `inject`   | `Block`   | —       |
 

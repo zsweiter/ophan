@@ -1,6 +1,7 @@
 """Level 0: the binary validates configurations, starts, reports its probes and stops."""
 
 import socket
+import threading
 import time
 
 import pytest
@@ -177,6 +178,63 @@ def test_starts_and_answers_the_probes(upstream, start):
 
     assert "ophan_upstream_healthy" in ophan.metrics()
     assert Request.get("/health/ready").send(ophan.admin).status == 404, "old probe path"
+
+
+def test_probe_command_asks_the_running_instance(upstream, start, probe):
+    """ophan --probe exits 0 while the probe of the running instance answers 2xx."""
+    ophan = start(basic(upstream("api").address))
+    master = ophan.dir / "master.conf"
+
+    for name in [None, "ready", "live", "startup"]:
+        result = probe(master, name)
+        assert result.returncode == 0, f"{name}: {result.stderr}"
+
+
+@pytest.mark.parametrize(
+    ("admin", "message"),
+    [
+        ('admin { listen = "127.0.0.1:${PORT}" }', "Connection refused"),
+        ('admin { listen = "127.0.0.1:${PORT}"  health = false }', "health = false"),
+        ("", "no admin listener"),
+    ],
+)
+def test_probe_command_fails_without_a_probe(probe, tmp_path, admin, message):
+    """Exit 1, with the reason on stderr, when there is nothing to ask."""
+    master = tmp_path / "master.conf"
+    master.write_text(f'master "probe" {{\n    {admin.replace("${PORT}", str(free_port()))}\n}}\n')
+
+    result = probe(master)
+    assert result.returncode == 1, result.stderr
+    assert message in result.stderr
+
+
+def test_probe_command_follows_the_prefix_over_a_unix_socket(probe, tmp_path):
+    """The health prefix and a Unix socket admin listener; a 503 does not pass."""
+    path = tmp_path / "admin.sock"
+    master = tmp_path / "master.conf"
+    master.write_text(f'master "probe" {{\n    admin {{ listen = "unix:{path}"  health = "/probes" }}\n}}\n')
+
+    requests: list[bytes] = []
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+        server.listen()
+        server.settimeout(10)
+
+        def answer(status: str) -> None:
+            conn, _ = server.accept()
+            with conn:
+                requests.append(conn.recv(1024).split(b"\r\n")[0])
+                conn.sendall(f"HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n".encode())
+
+        for status, name, code in [("200 OK", "live", 0), ("503 Service Unavailable", None, 1)]:
+            worker = threading.Thread(target=answer, args=(status,))
+            worker.start()
+            result = probe(master, name)
+            worker.join()
+            assert result.returncode == code, result.stderr
+
+    assert requests == [b"GET /probes/livez HTTP/1.1", b"GET /probes/readyz HTTP/1.1"]
+    assert "503" in result.stderr
 
 
 def test_busy_port_fails_the_start(spawn):

@@ -300,10 +300,11 @@ Notes:
   ophan's config and cloudflared's `service` use the identical string. If the
   paths differ, use the *container* path in ophan's config and the *host* path
   in cloudflared — they point at the same inode.
-- **Permissions to connect** — `permissions` sets the socket mode. The default
-  `0666` lets any process that can reach the file connect, whatever its uid
-  (nginx runs as `101`, cloudflared as `65532`); restrict it to `0660` when the
-  proxy shares uid or gid `65532`.
+- **Permissions to connect** — `permissions` sets the socket mode and is
+  required for unix listeners (a listener without it is rejected at config
+  load, so the listener never falls back to a wide default); nginx runs as
+  `101`, cloudflared as `65532`, so set a mode that lets the proxy connect
+  (share uid/gid `65532` or allow the needed bit explicitly).
 - **Bridge vs host network** — not needed for the socket. Use `--network host`
   only if you want XDP/eBPF filtering or TCP listeners bound directly on the
   host without publishing ports.

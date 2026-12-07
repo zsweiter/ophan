@@ -81,11 +81,15 @@ clean:
 fmt:
 	$(CARGO) fmt --all -- --check
 
+# The default build and the container build (no `upgrade`); `lint-all` adds `xdp`, which
+# needs bpf-linker.
 lint:
-	$(CARGO) clippy --all-targets --all-features --exclude ophan-bpf -- -D warnings
+	$(CARGO) clippy --workspace --all-targets --exclude ophan-bpf -- -D warnings
+	$(CARGO) clippy -p $(APP_NAME) --all-targets --no-default-features -- -D warnings
 
 lint-all:
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
+	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
+
 check:
 	$(CARGO) check --all-targets
 

@@ -1,5 +1,7 @@
 use cli::{Parser, Subcommand};
 
+use crate::admin::Probe;
+
 #[cfg(all(unix, feature = "upgrade"))]
 use crate::sys::Signal;
 #[cfg(all(unix, feature = "upgrade"))]
@@ -12,6 +14,12 @@ pub enum Command {
 
     #[arg(short = "v", flag = "--version", help = "Print version and exit")]
     Version,
+
+    #[arg(
+        flag = "--probe",
+        help = "Ask the admin listener for a probe ([ready], live or startup); exit 0 when it passes, 1 otherwise"
+    )]
+    Probe(Option<Probe>),
 
     #[cfg(all(unix, feature = "upgrade"))]
     #[arg(flag = "--doctor", help = "Run diagnostics and system health checks")]
@@ -82,6 +90,20 @@ mod tests {
         assert_eq!(app.cmd, Some(Command::Signal(Signal::Reload)));
 
         assert!(!parse(&["-s", "reload"]).unwrap().all);
+    }
+
+    #[test]
+    fn probe_defaults_to_ready() {
+        assert_eq!(parse(&["--probe"]).unwrap().cmd, Some(Command::Probe(None)));
+        assert_eq!(
+            parse(&["--probe", "live"]).unwrap().cmd,
+            Some(Command::Probe(Some(Probe::Live)))
+        );
+        assert_eq!(
+            parse(&["--probe", "startup", "-c", "/etc/ophan/master.conf"]).unwrap().cmd,
+            Some(Command::Probe(Some(Probe::Startup)))
+        );
+        assert!(parse(&["--probe", "healthy"]).is_err());
     }
 
     #[test]

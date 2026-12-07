@@ -369,7 +369,7 @@ if curl -fLs \
 
     ok "Checksum verified"
 else
-    warn "Checksum file unavailable"
+    fail "Checksum file unavailable — refusing to install unverified release artifact"
 fi
 
 # ──────────────────────────────────────────────────────────────

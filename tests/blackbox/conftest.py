@@ -11,6 +11,7 @@ to it over the network, against mock upstreams and a mock OIDC provider.
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -126,6 +127,17 @@ def oidc() -> Iterator[Oidc]:
 def config_check(ophan_bin: Path) -> Callable[[Setup], object]:
     """Runs `ophan -t` on a setup."""
     return lambda setup: check(ophan_bin, setup)
+
+
+@pytest.fixture
+def probe(ophan_bin: Path) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Runs `ophan --probe [name] -c master`: `probe(master, name=None)`."""
+
+    def run(master: Path, name: str | None = None) -> subprocess.CompletedProcess[str]:
+        args = [str(ophan_bin), "--probe", *([name] if name else []), "-c", str(master)]
+        return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+    return run
 
 
 @pytest.fixture

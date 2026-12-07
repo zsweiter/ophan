@@ -43,6 +43,37 @@ impl JwtValidator {
 
         Ok(claims)
     }
+
+    /// Like [`Self::validate`], but accepts a token that expired at most `grace` seconds ago:
+    /// the token of a session being refreshed. Every other rule still applies.
+    pub fn validate_expired(
+        &self,
+        token: &str,
+        key: &DecodingKey,
+        algorithm: Algorithm,
+        config: &JwtValidatorConfig,
+        grace: u64,
+    ) -> Result<Claims, JwtError> {
+        let mut validation = config.validation(algorithm).clone();
+        validation.validate_exp = false;
+
+        let claims = decode::<Claims>(token, key, &validation)?.claims;
+
+        let now = get_current_timestamp().as_secs();
+        let expires_at = u64::try_from(claims.exp).unwrap_or(u64::MAX);
+        if now > expires_at.saturating_add(grace) {
+            return Err(ErrorKind::ExpiredSignature.into());
+        }
+
+        if let (Some(max_skew), Some(iat)) = (config.max_iat_future_skew_secs(), claims.iat) {
+            let issued_at = u64::try_from(iat).unwrap_or(u64::MAX);
+            if issued_at > now.saturating_add(max_skew) {
+                return Err(ErrorKind::ImmatureSignature.into());
+            }
+        }
+
+        Ok(claims)
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +101,26 @@ mod tests {
 
     fn now() -> u64 {
         get_current_timestamp().as_secs()
+    }
+
+    #[test]
+    fn an_expired_token_passes_only_within_the_grace() {
+        let token = sign(json!({ "sub": "u", "iat": now() - 7200, "exp": now() - 3600, "iss": ISS, "aud": AUD }));
+        let key = DecodingKey::from_secret(SECRET);
+        let validator = JwtValidator::new();
+
+        assert!(matches!(
+            validate(&token, &config()).unwrap_err().kind(),
+            ErrorKind::ExpiredSignature
+        ));
+        assert!(validator.validate_expired(&token, &key, Algorithm::HS256, &config(), 7200).is_ok());
+
+        let err = validator.validate_expired(&token, &key, Algorithm::HS256, &config(), 600).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ExpiredSignature));
+
+        let wrong_aud = sign(json!({ "sub": "u", "iat": now() - 7200, "exp": now() - 3600, "iss": ISS, "aud": "other" }));
+        let err = validator.validate_expired(&wrong_aud, &key, Algorithm::HS256, &config(), 7200).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::InvalidAudience));
     }
 
     #[test]

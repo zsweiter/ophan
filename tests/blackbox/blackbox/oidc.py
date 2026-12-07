@@ -36,6 +36,13 @@ def b64url(data: bytes | str) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def jwk_thumbprint(jwk: dict[str, str]) -> str:
+    """RFC 7638 SHA-256 thumbprint of an EC or RSA public key."""
+    members = ("crv", "kty", "x", "y") if jwk["kty"] == "EC" else ("e", "kty", "n")
+    canonical = json.dumps({name: jwk[name] for name in members}, separators=(",", ":"), sort_keys=True)
+    return b64url(hashlib.sha256(canonical.encode()).digest())
+
+
 VALID_REFRESH_TOKEN = "refresh-ok"
 ROTATED_REFRESH_TOKEN = "refresh-rotated"
 
@@ -44,13 +51,19 @@ class Oidc:
     """With `minimal`, the discovery document has only `issuer` and `jwks_uri`.
 
     `/token` exchanges `VALID_REFRESH_TOKEN` for a new access token and `ROTATED_REFRESH_TOKEN`,
-    and answers `400 invalid_grant` for any other refresh token.
+    and answers `400 invalid_grant` for any other refresh token. A request with a `DPoP` proof
+    is checked as an RFC 9449 authorization server does (`typ`, signature, `htm`, `htu`, unused
+    `jti`, and `nonce` when `dpop_nonce` is set) and gets a DPoP token bound to the proof's key,
+    which must be the key of `dpop_bound_key` when it is set.
     """
 
     def __init__(self, minimal: bool = False) -> None:
         self.minimal = minimal
         self.jwks = JWKS
         self.down = False
+        self.dpop_nonce: str | None = None
+        self.dpop_bound_key: str | None = None
+        self._dpop_jtis: set[str] = set()
         self._server = MockServer(self._handle)
 
     def rotate(self) -> None:
@@ -84,6 +97,9 @@ class Oidc:
             form = dict(parse_qsl(request.body.decode()))
             if form.get("grant_type") != "refresh_token" or form.get("refresh_token") != VALID_REFRESH_TOKEN:
                 return Reply.json(400, {"error": "invalid_grant", "error_description": "refresh token expired"})
+            proof = request.header("DPoP")
+            if proof is not None:
+                return self._dpop_token(proof)
             return Reply.json(
                 200,
                 {
@@ -96,9 +112,46 @@ class Oidc:
             )
         return Reply(404, b"not found")
 
+    def _dpop_token(self, proof: str) -> Reply:
+        try:
+            header = jwt.get_unverified_header(proof)
+            key = jwt.PyJWK(header["jwk"])
+            claims = jwt.decode(proof, key.key, algorithms=[header["alg"]], options={"verify_aud": False})
+        except (jwt.PyJWTError, KeyError, ValueError):
+            return Reply.json(400, {"error": "invalid_dpop_proof"})
+
+        if header.get("typ") != "dpop+jwt" or claims.get("htm") != "POST" or claims.get("htu") != f"{self.issuer}/token":
+            return Reply.json(400, {"error": "invalid_dpop_proof"})
+        if claims.get("jti") in self._dpop_jtis or "ath" in claims:
+            return Reply.json(400, {"error": "invalid_dpop_proof"})
+        if self.dpop_nonce is not None and claims.get("nonce") != self.dpop_nonce:
+            reply = Reply.json(400, {"error": "use_dpop_nonce"})
+            reply.headers.append(("DPoP-Nonce", self.dpop_nonce))
+            return reply
+        self._dpop_jtis.add(claims["jti"])
+
+        jkt = jwk_thumbprint(header["jwk"])
+        if self.dpop_bound_key is not None and jkt != self.dpop_bound_key:
+            return Reply.json(400, {"error": "invalid_grant", "error_description": "refresh token bound to another key"})
+
+        return Reply.json(
+            200,
+            {
+                "access_token": self.token({**self.claims(), "cnf": {"jkt": jkt}}),
+                "token_type": "DPoP",
+                "expires_in": 600,
+                "refresh_token": ROTATED_REFRESH_TOKEN,
+                "refresh_expires_in": 86400,
+            },
+        )
+
     def token_requests(self) -> list[dict[str, str]]:
         """Forms posted to `/token`."""
         return [dict(parse_qsl(r.body.decode())) for r in self._server.requests() if r.path == "/token"]
+
+    def token_proofs(self) -> list[str | None]:
+        """`DPoP` headers of the requests posted to `/token`."""
+        return [r.header("DPoP") for r in self._server.requests() if r.path == "/token"]
 
     @property
     def issuer(self) -> str:

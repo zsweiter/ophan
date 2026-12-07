@@ -60,11 +60,14 @@ impl Fds {
         self.map.iter().map(|(key, val)| (key.clone(), val)).unzip()
     }
 
-    pub fn deserialize(&mut self, binds: Vec<String>, fds: Vec<RawFd>) {
-        assert_eq!(binds.len(), fds.len());
+    pub fn deserialize(&mut self, binds: Vec<String>, fds: Vec<RawFd>) -> Result<(), Error> {
+        if binds.len() != fds.len() {
+            return Err(Error::EINVAL);
+        }
         for (bind, fd) in binds.into_iter().zip(fds) {
             self.map.insert(bind, fd);
         }
+        Ok(())
     }
 
     pub fn send_to_sock<P>(&self, path: &P) -> Result<usize, Error>
@@ -84,7 +87,7 @@ impl Fds {
         let mut de_buf: [u8; 2048] = [0; 2048];
         let (fds, bytes) = get_fds_from(path, &mut de_buf, None)?;
         let keys = deserialize_vec_string(&de_buf[..bytes])?;
-        self.deserialize(keys, fds);
+        self.deserialize(keys, fds)?;
         Ok(())
     }
 
@@ -165,7 +168,7 @@ where
         // not require ownership or lifetime guarantees.
         unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) },
         path,
-        stat::Mode::from_bits_truncate(0o666),
+        stat::Mode::from_bits_truncate(0o660),
         stat::FchmodatFlags::FollowSymlink,
     )
     .unwrap();
@@ -194,6 +197,19 @@ where
     //
     // SAFETY: `fd` was just returned by accept(2) and is not owned or closed anywhere else.
     let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let cred = socket::getsockopt(&conn, socket::sockopt::PeerCredentials)
+        .map_err(|e| {
+            error!("Failed to read peer credentials from upgrade socket {path}: {e:?}");
+            e
+        })?;
+    // SAFETY: getuid/getgid are always successful and cannot fail (POSIX).
+    if cred.uid() != unsafe { libc::getuid() } || cred.gid() != unsafe { libc::getgid() } {
+        if nix::unistd::close(listen_fd).is_ok() {
+            let _ = nix::unistd::unlink(path);
+        }
+        return Err(Error::EPERM);
+    }
 
     let mut io_vec = [IoSliceMut::new(payload); 1];
     let mut cmsg_buf = nix::cmsg_space!([RawFd; MAX_FDS]);
@@ -424,10 +440,18 @@ mod tests {
 
         let (k, v) = fds.serialize();
         let mut fds2 = Fds::new();
-        fds2.deserialize(k, v);
+        fds2.deserialize(k, v).expect("matching keys and fds deserialize");
 
         assert_eq!(128, *fds2.get(&key1).unwrap());
         assert_eq!(129, *fds2.get(&key2).unwrap());
+    }
+
+    #[test]
+    fn test_table_deserialize_rejects_mismatched_payload() {
+        init_log();
+        let mut fds = Fds::new();
+        let err = fds.deserialize(vec!["0.0.0.0:80".to_string()], vec![]).unwrap_err();
+        assert_eq!(err, Error::EINVAL);
     }
 
     #[test]

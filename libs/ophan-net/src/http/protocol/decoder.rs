@@ -192,9 +192,26 @@ impl Decoder {
                 }
 
                 let start = end + 2;
-                let chunk_end = start + chunk_size;
+                // The chunk-size field is peer-supplied and untrusted: bound it by
+                // the remaining body budget before it is used for pointer
+                // arithmetic or buffering decisions, and never let the addition
+                // wrap (a wrapping chunk_end can coincide with this line's own
+                // CRLF, passing the framing check, and panic the slice below).
+                if chunk_size > self.max_body_size.saturating_sub(body.len()) {
+                    return Err(ErrorKind::BodyTooLarge.into());
+                }
+                let chunk_end = match start.checked_add(chunk_size) {
+                    Some(end) => end,
+                    None => return Err(ErrorKind::InvalidChunkEncoding.into()),
+                };
 
                 if buf.len() < chunk_end + 2 {
+                    // Bound buffer growth per read, mirroring read_until_close:
+                    // a declared chunk larger than the body cap must never be
+                    // buffered in full before the size check runs.
+                    if buf.len() > self.max_body_size {
+                        return Err(ErrorKind::BodyTooLarge.into());
+                    }
                     let n = stream.read(&mut temp).await?;
                     if n == 0 {
                         return Err(ErrorKind::ConnectionClosed.into());

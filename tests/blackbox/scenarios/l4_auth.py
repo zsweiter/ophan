@@ -5,13 +5,17 @@ import base64
 import hashlib
 import hmac
 import json
+import re
+import threading
 import time
+import uuid
 
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from blackbox.harness import Setup
-from blackbox.oidc import ROGUE_KEY, ROTATED_REFRESH_TOKEN, VALID_REFRESH_TOKEN, Oidc, b64url, now
+from blackbox.oidc import ROGUE_KEY, ROTATED_REFRESH_TOKEN, VALID_REFRESH_TOKEN, Oidc, b64url, jwk_thumbprint, now
 from blackbox.rawhttp import Request
 
 pytestmark = pytest.mark.level(4)
@@ -252,6 +256,243 @@ policy auth "hmac" {
     ophan = spawn(setup, env={"BB_JWT_KEY": "a2V5", "BB_JWT_KEY_FILE": str(secret)})
     assert ophan.process.wait(15) != 0
     assert "BB_JWT_KEY_FILE" in ophan.stderr()
+
+
+class DpopClient:
+    """A client with its own P-256 key: tokens bound to it (`cnf.jkt`) and proofs signed with it."""
+
+    def __init__(self) -> None:
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        numbers = self.key.public_key().public_numbers()
+        self.jwk = {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": b64url(numbers.x.to_bytes(32, "big")),
+            "y": b64url(numbers.y.to_bytes(32, "big")),
+        }
+        self.thumbprint = jwk_thumbprint(self.jwk)
+
+    def token(self, oidc: Oidc, **claims) -> str:
+        return oidc.token({**oidc.claims(), "cnf": {"jkt": self.thumbprint}, **claims})
+
+    def proof(self, method: str, url: str, token: str | None = None, nonce: str | None = None) -> str:
+        """A proof for `method url`; for a resource it carries `ath`, the hash of `token`."""
+        claims: dict = {"jti": uuid.uuid4().hex, "htm": method, "htu": url, "iat": now()}
+        if token is not None:
+            claims["ath"] = b64url(hashlib.sha256(token.encode()).digest())
+        if nonce is not None:
+            claims["nonce"] = nonce
+        return jwt.encode(claims, self.key, algorithm="ES256", headers={"typ": "dpop+jwt", "jwk": self.jwk})
+
+
+@pytest.mark.parametrize(
+    ("dpop_proof", "scheme", "with_proof", "expected"),
+    [
+        ("auto", "DPoP", True, 200),
+        ("required", "DPoP", True, 200),
+        ("auto", "DPoP", False, 401),
+        ("auto", "Bearer", True, 401),
+        ("required", "Bearer", False, 401),
+        ("disabled", "DPoP", True, 401),
+    ],
+    ids=[
+        "auto accepts dpop",
+        "required accepts dpop",
+        "dpop without proof",
+        "bound token as bearer",
+        "required refuses bearer",
+        "disabled refuses dpop",
+    ],
+)
+def test_dpop_with_the_default_sources(upstream, oidc, start, dpop_proof, scheme, with_proof, expected):
+    """Without a sources block, Authorization: DPoP is read and the dpop_proof policy decides."""
+    api = upstream("api")
+    ophan = start(policy_setup(api, oidc, f'dpop_proof = "{dpop_proof}"'))
+    client = DpopClient()
+    token = client.token(oidc)
+
+    request = Request.get("/private/data").header("Authorization", f"{scheme} {token}")
+    if with_proof:
+        request.header("DPoP", client.proof("GET", "http://localhost/private/data", token))
+
+    assert request.send(ophan.http).status == expected
+    assert api.count() == (1 if expected == 200 else 0)
+
+
+API_URL = "http://localhost/private/data"
+
+
+def dpop_refresh_setup(api, oidc: Oidc) -> Setup:
+    """A public client (no secret): the access token in `Authorization: DPoP`, the refresh token
+    in a cookie, and the new access token returned in a header."""
+    return policy_setup(
+        api,
+        oidc,
+        """client_id = "spa"
+    refresh {
+        sources { cookie { name = "op_refresh" } }
+        inject {
+            access_token { header { name = "X-Access-Token" } }
+            refresh_token { cookie { name = "op_refresh" path = "/private" } }
+        }
+    }""",
+    )
+
+
+def dpop_request(client: DpopClient, token: str, refresh_proof: str | None = None, api_proof: str | None = None) -> Request:
+    request = (
+        Request.get("/private/data")
+        .header("Authorization", f"DPoP {token}")
+        .header("DPoP", api_proof or client.proof("GET", API_URL, token))
+        .header("Cookie", f"op_refresh={VALID_REFRESH_TOKEN}")
+    )
+    if refresh_proof is not None:
+        request.header("DPoP-Refresh", refresh_proof)
+    return request
+
+
+def refresh_htu(response) -> str:
+    challenge = response.header("www-authenticate") or ""
+    match = re.search(r'refresh_htu="([^"]+)"', challenge)
+    assert match, f"no refresh_htu in {challenge!r}"
+    return match.group(1)
+
+
+def test_expired_dpop_session_is_refreshed_with_a_second_proof(upstream, oidc, start):
+    """401 names the token endpoint; the retry with a DPoP-Refresh proof gets a token bound to the same key."""
+    api = upstream("api")
+    ophan = start(dpop_refresh_setup(api, oidc))
+    client = DpopClient()
+    expired = client.token(oidc, exp=now() - 600)
+
+    challenge = dpop_request(client, expired).send(ophan.http)
+    assert challenge.status == 401
+    assert challenge.header("www-authenticate").startswith('DPoP error="invalid_token", algs="ES256')
+    htu = refresh_htu(challenge)
+    assert htu == f"{oidc.issuer}/token"
+    assert oidc.token_requests() == [], "no refresh without the client's proof"
+
+    refresh_proof = client.proof("POST", htu)
+    response = dpop_request(client, expired, refresh_proof).send(ophan.http)
+    assert response.status == 200
+    assert oidc.token_proofs() == [refresh_proof], "the proof reaches the provider unchanged"
+    assert "dpop-refresh" not in {name.lower() for name, _ in api.last().headers}
+
+    issued = response.header("x-access-token")
+    assert jwt.decode(issued, options={"verify_signature": False})["cnf"]["jkt"] == client.thumbprint
+    refresh_cookie = next(v for k, v in response.headers if k.lower() == "set-cookie" and v.startswith("op_refresh="))
+    assert refresh_cookie.startswith(f"op_refresh={ROTATED_REFRESH_TOKEN};")
+
+    following = (
+        Request.get("/private/data")
+        .header("Authorization", f"DPoP {issued}")
+        .header("DPoP", client.proof("GET", API_URL, issued))
+        .send(ophan.http)
+    )
+    assert following.status == 200
+    assert api.count() == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["another key", "proof for the api", "api proof of another token", "expired a day ago"],
+)
+def test_dpop_refresh_refuses_proofs_that_do_not_prove_the_session(upstream, oidc, start, case):
+    """Both proofs must be signed with the session's key, for the right target and token: 401, the provider is not asked."""
+    api = upstream("api")
+    ophan = start(dpop_refresh_setup(api, oidc))
+    client = DpopClient()
+    expired = client.token(oidc, exp=now() - 600)
+    htu = f"{oidc.issuer}/token"
+    refresh_proof = client.proof("POST", htu)
+    api_proof = None
+
+    if case == "another key":
+        refresh_proof = DpopClient().proof("POST", htu)
+    elif case == "proof for the api":
+        refresh_proof = client.proof("POST", API_URL)
+    elif case == "api proof of another token":
+        api_proof = client.proof("GET", API_URL, client.token(oidc))
+    elif case == "expired a day ago":
+        expired = client.token(oidc, exp=now() - 90_000)
+
+    response = dpop_request(client, expired, refresh_proof, api_proof).send(ophan.http)
+    assert response.status == 401
+    assert "refresh_htu" not in (response.header("www-authenticate") or "")
+    assert oidc.token_requests() == []
+    assert api.count() == 0
+
+
+def test_an_accepted_dpop_refresh_cannot_be_replayed(upstream, oidc, start):
+    """The proof of a request that was refreshed is spent: sending it again is refused."""
+    api = upstream("api")
+    ophan = start(dpop_refresh_setup(api, oidc))
+    client = DpopClient()
+    expired = client.token(oidc, exp=now() - 600)
+    htu = f"{oidc.issuer}/token"
+    api_proof = client.proof("GET", API_URL, expired)
+
+    assert dpop_request(client, expired, client.proof("POST", htu), api_proof).send(ophan.http).status == 200
+    replay = dpop_request(client, expired, client.proof("POST", htu), api_proof).send(ophan.http)
+    assert replay.status == 401
+    assert 'error="invalid_dpop_proof"' in replay.header("www-authenticate")
+    assert len(oidc.token_requests()) == 1
+    assert api.count() == 1
+
+
+def test_dpop_refresh_retries_with_the_provider_nonce(upstream, oidc, start):
+    """use_dpop_nonce from the provider reaches the client as a 401 with DPoP-Nonce; the next proof carries it."""
+    api = upstream("api")
+    ophan = start(dpop_refresh_setup(api, oidc))
+    oidc.dpop_nonce = "nonce-1"
+    client = DpopClient()
+    expired = client.token(oidc, exp=now() - 600)
+    htu = f"{oidc.issuer}/token"
+
+    first = dpop_request(client, expired, client.proof("POST", htu)).send(ophan.http)
+    assert first.status == 401
+    assert first.header("dpop-nonce") == "nonce-1"
+    assert 'error="use_dpop_nonce"' in first.header("www-authenticate")
+    assert refresh_htu(first) == htu
+
+    second = dpop_request(client, expired, client.proof("POST", htu, nonce="nonce-1")).send(ophan.http)
+    assert second.status == 200
+    assert len(oidc.token_requests()) == 2
+    assert api.count() == 1
+
+
+def test_parallel_dpop_refreshes_reach_the_provider_once(upstream, oidc, start):
+    """Requests of one session refreshing at once share a single token request."""
+    api = upstream("api")
+    api.slow(0.2)
+    ophan = start(dpop_refresh_setup(api, oidc))
+    client = DpopClient()
+    expired = client.token(oidc, exp=now() - 600)
+    htu = f"{oidc.issuer}/token"
+    requests = [dpop_request(client, expired, client.proof("POST", htu)) for _ in range(5)]
+
+    statuses: list[int] = []
+    threads = [threading.Thread(target=lambda r=r: statuses.append(r.send(ophan.http).status)) for r in requests]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert statuses == [200] * 5
+    assert len(oidc.token_requests()) == 1
+
+
+def test_a_dpop_refresh_token_bound_to_another_key_is_refused(upstream, oidc, start):
+    """The provider binds the refresh token of a public client to its key: another key's session cannot use it."""
+    api = upstream("api")
+    ophan = start(dpop_refresh_setup(api, oidc))
+    owner, thief = DpopClient(), DpopClient()
+    oidc.dpop_bound_key = owner.thumbprint
+    expired = thief.token(oidc, exp=now() - 600)
+
+    response = dpop_request(thief, expired, thief.proof("POST", f"{oidc.issuer}/token")).send(ophan.http)
+    assert response.status == 401
+    assert api.count() == 0
 
 
 def refresh_setup(api, oidc: Oidc) -> Setup:

@@ -159,20 +159,32 @@ so load balancers stop sending new traffic before the listeners close (see
 
 ### Container health checks
 
-The container image has no shell or curl; it ships the static `httpcheck` binary of
-[microcheck](https://github.com/tarampampam/microcheck) and its `HEALTHCHECK` queries the
-ready probe:
+The container image has no shell or curl. The `ophan` binary asks the probes itself:
 
 ```dockerfile
 HEALTHCHECK --interval=5m --timeout=3s --start-period=30s --start-interval=1s \
-    CMD ["httpcheck", "http://localhost:9090/readyz"]
+    CMD ["ophan", "--probe"]
 ```
 
-`httpcheck` exits `0` on a `2xx` answer and `1` otherwise. Keep the admin listener on port
-9090 with the health probes enabled, or override the health check.
+`ophan --probe [ready|live|startup]` reads the `admin` block of the master file (`-c`, or
+`CONFIG_PATH`), without the gateways it includes, and sends a `GET` to the probe on the admin
+listener. It defaults to `ready`, follows the `health` prefix, reaches an unspecified bind
+address (`0.0.0.0`, `[::]`) on the loopback and also works over a Unix socket.
 
-It is meant for Docker and Swarm `HEALTHCHECK`; Kubernetes should use `httpGet` probes on the
-admin port instead.
+| Exit code | Meaning                                                                                       |
+| --------- | --------------------------------------------------------------------------------------------- |
+| `0`       | The probe answered `2xx`                                                                      |
+| `1`       | Any other answer, no answer within 2 seconds, no `admin` block, or `health = false`           |
+
+The reason of a failure is printed on stderr, which `docker inspect` keeps in the health log:
+
+```text
+ready probe: 503 from 127.0.0.1:9090/readyz
+```
+
+Keep the admin listener with the health probes enabled, or override the health check. Docker
+and Swarm use `HEALTHCHECK`; Kubernetes should use `httpGet` probes on the admin port, or an
+`exec` probe running `ophan --probe live` where the admin port is not reachable.
 
 ### Exported metrics
 

@@ -1513,6 +1513,7 @@ fn parse_raw_sources(pair: pest::iterators::Pair<Rule>) -> Vec<RawTokenSource> {
 fn parse_raw_refresh(pair: pest::iterators::Pair<Rule>) -> RawRefreshConfig {
     let mut enabled = None;
     let mut endpoint = None;
+    let mut dpop_header = None;
     let mut sources = None;
     let mut inject = None;
 
@@ -1524,6 +1525,9 @@ fn parse_raw_refresh(pair: pest::iterators::Pair<Rule>) -> RawRefreshConfig {
             },
             Rule::refresh_endpoint => {
                 endpoint = Some(extract_str(body.into_inner().next().unwrap()));
+            },
+            Rule::refresh_dpop_header => {
+                dpop_header = Some(extract_str(body.into_inner().next().unwrap()));
             },
             Rule::sources_block => {
                 let srcs = parse_raw_sources(body);
@@ -1537,7 +1541,7 @@ fn parse_raw_refresh(pair: pest::iterators::Pair<Rule>) -> RawRefreshConfig {
         }
     }
 
-    RawRefreshConfig { enabled, endpoint, sources, inject }
+    RawRefreshConfig { enabled, endpoint, dpop_header, sources, inject }
 }
 
 fn parse_raw_secret(pair: pest::iterators::Pair<'_, Rule>) -> Result<RawSecretValue<'_>, ConfigError> {
@@ -2793,6 +2797,7 @@ policy auth "default" {
     refresh {
         enabled = true
         endpoint = "http://localhost:4040/v1/oauth/token"
+        dpop_header = "X-Refresh-Proof"
 
         sources {
             cookie {
@@ -2830,6 +2835,7 @@ policy auth "default" {
                 let refresh = config.refresh.as_ref().unwrap();
                 assert_eq!(refresh.enabled, Some(true));
                 assert_eq!(refresh.endpoint, Some("http://localhost:4040/v1/oauth/token"));
+                assert_eq!(refresh.dpop_header, Some("X-Refresh-Proof"));
                 assert!(refresh.sources.is_some());
                 let inject = refresh.inject.as_ref().unwrap();
                 assert_eq!(inject.access_token.len(), 2);

@@ -417,16 +417,37 @@ impl PathMatcherSet {
 
     #[inline]
     pub fn matches<T: AsRef<[u8]>>(&self, input: T) -> bool {
+        self.check(input) == MatchOutcome::Match
+    }
+
+    /// Tri-state match outcome. [`MatchOutcome::Aborted`] means the search hit its
+    /// internal frontier bound before conclusively deciding: authorization consumers
+    /// (e.g. static-file exclusion) MUST fail closed on it, because an aborted search
+    /// is indistinguishable from "no match" in the boolean [`Self::matches`].
+    #[inline]
+    pub fn check<T: AsRef<[u8]>>(&self, input: T) -> MatchOutcome {
         let Some(fast) = &self.fast else {
-            return false;
+            return MatchOutcome::NoMatch;
         };
 
         match fast {
-            FastPath::SingleLiteral(lit) => input.as_ref() == lit.as_ref(),
-            FastPath::Exact(set) => set.contains(input.as_ref()),
+            FastPath::SingleLiteral(lit) => (input.as_ref() == lit.as_ref()).then_some(MatchOutcome::Match).unwrap_or(MatchOutcome::NoMatch),
+            FastPath::Exact(set) => set.contains(input.as_ref()).then_some(MatchOutcome::Match).unwrap_or(MatchOutcome::NoMatch),
             FastPath::General => self.matches_backtrack(input.as_ref()),
         }
     }
+}
+
+/// Outcome of a [`PathMatcherSet::check`] match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchOutcome {
+    /// The input conclusively matches at least one pattern.
+    Match,
+    /// The search concluded without a match.
+    NoMatch,
+    /// The search hit its internal frontier bound and was abandoned: the input
+    /// may or may not match. Fail closed on this outcome.
+    Aborted,
 }
 
 const MAX_STACK_DEPTH: usize = 64; // 2 KB aprox.
@@ -440,9 +461,9 @@ struct MatchFrame<'a> {
 }
 
 impl PathMatcherSet {
-    fn matches_backtrack(&self, input: &[u8]) -> bool {
+    fn matches_backtrack(&self, input: &[u8]) -> MatchOutcome {
         if self.nodes.is_empty() {
-            return false;
+            return MatchOutcome::NoMatch;
         }
 
         let mut stack = [MatchFrame { input: &[], child_start: 0, child_end: 0, progress: 0 }; MAX_STACK_DEPTH];
@@ -464,13 +485,13 @@ impl PathMatcherSet {
                 for idx in frame.child_start..frame.child_end {
                     let node = &self.nodes[idx as usize];
                     match node.token {
-                        NodeToken::DeepWildcard | NodeToken::DeepWilcardDir => return true,
-                        NodeToken::Wildcard if node.is_terminal => return true,
+                        NodeToken::DeepWildcard | NodeToken::DeepWilcardDir => return MatchOutcome::Match,
+                        NodeToken::Wildcard if node.is_terminal => return MatchOutcome::Match,
                         NodeToken::Group { start, end } if node.is_terminal => {
                             for g in start..end {
                                 let span = self.group_spans[g as usize];
                                 if span.start == span.end {
-                                    return true;
+                                    return MatchOutcome::Match;
                                 }
                             }
                         },
@@ -499,11 +520,11 @@ impl PathMatcherSet {
                     if remaining.starts_with(lit) {
                         let next = &remaining[lit.len()..];
                         if next.is_empty() && node.is_terminal {
-                            return true;
+                            return MatchOutcome::Match;
                         }
                         if node.children.0 < node.children.1 {
                             if sp >= MAX_STACK_DEPTH {
-                                return false; // stack overflow 
+                                return MatchOutcome::Aborted; // stack overflow 
                             }
                             stack[sp] = MatchFrame {
                                 input: next,
@@ -526,11 +547,11 @@ impl PathMatcherSet {
 
                         let next = &remaining[offset..];
                         if next.is_empty() && node.is_terminal {
-                            return true;
+                            return MatchOutcome::Match;
                         }
                         if node.children.0 < node.children.1 {
                             if sp >= MAX_STACK_DEPTH {
-                                return false;
+                                return MatchOutcome::Aborted;
                             }
                             stack[sp] = MatchFrame {
                                 input: next,
@@ -550,7 +571,7 @@ impl PathMatcherSet {
                 NodeToken::DeepWildcard | NodeToken::DeepWilcardDir => {
                     // ** o **/
                     if node.is_terminal {
-                        return true;
+                        return MatchOutcome::Match;
                     }
 
                     let offset = frame.progress as usize;
@@ -559,7 +580,7 @@ impl PathMatcherSet {
                         frame.progress = 1;
                         if node.children.0 < node.children.1 {
                             if sp >= MAX_STACK_DEPTH {
-                                return false;
+                                return MatchOutcome::Aborted;
                             }
                             stack[sp] = MatchFrame {
                                 input: remaining,
@@ -588,7 +609,7 @@ impl PathMatcherSet {
 
                             if node.children.0 < node.children.1 {
                                 if sp >= MAX_STACK_DEPTH {
-                                    return false;
+                                    return MatchOutcome::Aborted;
                                 }
                                 stack[sp] = MatchFrame {
                                     input: next,
@@ -612,11 +633,11 @@ impl PathMatcherSet {
                     if !remaining.is_empty() && remaining[0] != b'/' {
                         let next = &remaining[1..];
                         if next.is_empty() && node.is_terminal {
-                            return true;
+                            return MatchOutcome::Match;
                         }
                         if node.children.0 < node.children.1 {
                             if sp >= MAX_STACK_DEPTH {
-                                return false;
+                                return MatchOutcome::Aborted;
                             }
                             stack[sp] = MatchFrame {
                                 input: next,
@@ -638,11 +659,11 @@ impl PathMatcherSet {
                         if bit_set != negated {
                             let next = &remaining[1..];
                             if next.is_empty() && node.is_terminal {
-                                return true;
+                                return MatchOutcome::Match;
                             }
                             if node.children.0 < node.children.1 {
                                 if sp >= MAX_STACK_DEPTH {
-                                    return false;
+                                    return MatchOutcome::Aborted;
                                 }
                                 stack[sp] = MatchFrame {
                                     input: next,
@@ -668,11 +689,11 @@ impl PathMatcherSet {
                         if remaining.starts_with(opt) {
                             let next = &remaining[opt.len()..];
                             if next.is_empty() && node.is_terminal {
-                                return true;
+                                return MatchOutcome::Match;
                             }
                             if node.children.0 < node.children.1 {
                                 if sp + pushed as usize >= MAX_STACK_DEPTH {
-                                    return false;
+                                    return MatchOutcome::Aborted;
                                 }
                                 stack[sp + pushed as usize] = MatchFrame {
                                     input: next,
@@ -689,7 +710,7 @@ impl PathMatcherSet {
             }
         }
 
-        false
+        MatchOutcome::NoMatch
     }
 }
 

@@ -8,7 +8,7 @@ version: "3.8"
 
 services:
     ophan:
-        image: ghcr.io/zsweiter/ophan:0.2.0
+        image: ghcr.io/zsweiter/ophan:0.2.2
         command: ["-c", "/etc/ophan/master.conf"]
         ports:
             # Ingress mode lets the new task start next to the old one (order: start-first);
@@ -23,7 +23,7 @@ services:
             - source: ophan_gateway_v1
               target: /etc/ophan/gateways/edge.conf
         healthcheck:
-            test: ["CMD", "httpcheck", "http://localhost:9090/readyz"]
+            test: ["CMD", "ophan", "--probe"]
             interval: 5s
             timeout: 3s
             retries: 3

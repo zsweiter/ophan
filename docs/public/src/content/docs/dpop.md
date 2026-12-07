@@ -11,8 +11,10 @@ binds the token to a key pair that the client generates, and the client signs a 
 with that key on every request. A stolen token is useless without the private key, and the
 private key never leaves the client.
 
-Ophan checks DPoP on every request that reaches a route with an `auth` policy. The client does
-the rest: it owns the key, signs the proofs and refreshes its tokens.
+Ophan checks DPoP on every request that reaches a route with an `auth` policy. The client owns
+the key and signs the proofs; with a [`refresh` block](#refresh-tokens) the gateway also renews
+an expired session with a proof the client signs for the token endpoint, so the client never
+needs to know where the authorization server is.
 
 ## Policy
 
@@ -22,10 +24,6 @@ policy auth "api" {
     audience = "api"
 
     dpop_proof = "required"   # auto | required | disabled
-
-    sources {
-        header { name = "Authorization" }   # no prefix: accepts both "DPoP" and "Bearer"
-    }
 }
 ```
 
@@ -35,9 +33,10 @@ policy auth "api" {
 | `required`        | Accepted with a valid `DPoP` proof   | Rejected                                                  |
 | `disabled`        | Rejected                             | Accepted, unless the token is DPoP-bound                  |
 
-Declare the `Authorization` source **without a prefix**. A source with `prefix = "Bearer "`,
-which is also the default when the policy has no `sources` block, only reads the `Bearer`
-scheme, so `Authorization: DPoP …` reaches the gateway as a request without a token.
+Without a `sources` block the token is read from `Authorization` with either scheme. A
+`sources` block replaces that default: declare `header { name = "Authorization" }` without a
+prefix to keep both schemes, since a source with `prefix = "Bearer "` only reads `Bearer` and
+`Authorization: DPoP …` then reaches the gateway as a request without a token.
 
 ## What Ophan Checks
 
@@ -66,8 +65,73 @@ The replay cache is per replica: see [Multiple Replicas](/deployment#multiple-re
 
 ## Refresh Tokens
 
-Refreshing a DPoP-bound session is the **client's** job. The token request needs its own
-proof, signed with the same private key, for `POST` to the token endpoint (RFC 9449 §5):
+A DPoP session is refreshed with a proof signed with the session's key for `POST` to the token
+endpoint (RFC 9449 §5). The gateway cannot sign it, but it can tell the client where to sign
+it and pass the proof on, so the token endpoint stays configured in one place: the policy.
+
+```hcl
+policy auth "api" {
+    issuer    = "https://auth.example.com"
+    audience  = "api"
+    client_id = "web-app"
+
+    refresh {
+        sources { cookie { name = "op_refresh" } }       # where the refresh token is read from
+        # dpop_header = "DPoP-Refresh"                   # the default
+        inject {
+            access_token  { header { name = "X-Access-Token" } }
+            refresh_token { cookie { name = "op_refresh" path = "/" } }
+        }
+    }
+}
+```
+
+1. The access token expired. The gateway answers `401` and names the token endpoint in the
+   challenge, as the `refresh_htu` parameter:
+
+   ```
+   HTTP/1.1 401 Unauthorized
+   WWW-Authenticate: DPoP error="invalid_token", algs="ES256 ES384 RS256 RS384 RS512 PS256 PS384 PS512 EdDSA",
+                     refresh_htu="https://auth.example.com/oauth/token"
+   ```
+
+2. The client repeats the request with a new proof for it and a second proof, for the token
+   endpoint, in `DPoP-Refresh`:
+
+   ```
+   GET /orders HTTP/1.1
+   Authorization: DPoP <the expired access token>
+   DPoP:          <proof: htm=GET, htu=https://api.example.com/orders, ath=hash of the expired token>
+   DPoP-Refresh:  <proof: htm=POST, htu=https://auth.example.com/oauth/token, no ath>
+   Cookie:        op_refresh=<refresh token>
+   ```
+
+3. The gateway checks both proofs, sends `DPoP-Refresh` unchanged to the token endpoint with the
+   refresh token and `client_id` (and `client_secret` for a confidential client), passes the
+   request on, and returns the new tokens with `inject`: here the access token in
+   `X-Access-Token` and the rotated refresh token in its cookie.
+
+Before it asks the authorization server, the gateway checks that the client holds the key the
+session is bound to:
+
+| Check                         | Rule                                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------- |
+| Expired access token          | Signature, `iss` and `aud` verify; it expired at most 24 hours ago; it has `cnf.jkt`              |
+| `DPoP`                        | Every check of [What Ophan Checks](#what-ophan-checks), against the expired token                 |
+| `DPoP-Refresh`                | `htm` is `POST`, `htu` is the token endpoint, no `ath`, unused `jti`, fresh `iat`                 |
+| Same key                      | Both proofs are signed with the key of the token's `cnf.jkt`                                      |
+| New access token              | `token_type` is `DPoP`, and a JWT access token is bound to the same `cnf.jkt`                     |
+
+Any failure answers `401`, and the authorization server is not asked. Requests of one session
+that refresh at the same time share a single token request, so a rotated refresh token is never
+sent twice. `DPoP-Refresh` is removed before the request reaches the upstream.
+
+A refresh token kept in an `HttpOnly` cookie never reaches JavaScript; a public client's refresh
+token is also bound to its key by the authorization server, so a copied cookie does not refresh
+without the private key.
+
+Without a `refresh` block the client refreshes directly at the token endpoint, with the same
+proof and the form body of RFC 6749:
 
 ```
 POST /oauth/token HTTP/1.1
@@ -78,35 +142,35 @@ DPoP: <proof with htm=POST, htu=https://auth.example.com/oauth/token, no ath>
 grant_type=refresh_token&refresh_token=...&client_id=...
 ```
 
-For public clients (browsers, mobile apps) the authorization server also binds the refresh
-token to the key, so only the client that holds it can refresh.
-
-Do not combine DPoP with the gateway's [`refresh` block](/authentication#refresh-tokens).
-The gateway cannot sign a proof for the client's key, and the `DPoP` header of the API
-request it would pass on was signed for that request (`htm`, `htu`, `ath`), not for the token
-endpoint, so an authorization server that follows RFC 9449 rejects it. The `refresh` block is
-for Bearer sessions kept in cookies.
+A Bearer session in cookies is refreshed by the gateway without any proof, inside the request,
+as described in [Authentication](/authentication#refresh-tokens).
 
 ## Nonces
 
 An authorization server may require a nonce in the proof (RFC 9449 §8). It then answers
 `400` with `{"error": "use_dpop_nonce"}` and a `DPoP-Nonce` header; the client repeats the
 request with a new proof that carries `nonce`. A resource server signals the same with `401`,
-`WWW-Authenticate: DPoP error="use_dpop_nonce"` and `DPoP-Nonce`. Ophan does not issue
-nonces itself, but the recipes below handle both cases, and keep the last nonce per origin.
+`WWW-Authenticate: DPoP error="use_dpop_nonce"` and `DPoP-Nonce`.
+
+Ophan does not issue nonces itself. When the authorization server asks for one during a
+refresh, the gateway answers `401` with its `DPoP-Nonce`, `error="use_dpop_nonce"` and
+`refresh_htu`, and the client signs a new `DPoP-Refresh` proof with that nonce. The recipes
+below handle every case and keep the last nonce per origin.
 
 ## Browsers
 
 ### CORS
 
-A browser app on another origin sends `DPoP` as a custom header and must read `DPoP-Nonce`
-and `WWW-Authenticate`, so the [CORS policy](/cors-headers) allows and exposes them:
+A browser app on another origin sends `DPoP` and `DPoP-Refresh` as custom headers, sends the
+refresh cookie, and must read `DPoP-Nonce`, `WWW-Authenticate` and the new access token, so the
+[CORS policy](/cors-headers) allows and exposes them:
 
 ```hcl
 policy cors "web" {
-    allow_origins  = ["https://app.example.com"]
-    allow_headers  = ["Authorization", "DPoP", "Content-Type"]
-    expose_headers = ["DPoP-Nonce", "WWW-Authenticate"]
+    allow_origins     = ["https://app.example.com"]
+    allow_credentials = true
+    allow_headers     = ["Authorization", "DPoP", "DPoP-Refresh", "Content-Type"]
+    expose_headers    = ["DPoP-Nonce", "WWW-Authenticate", "X-Access-Token"]
 }
 ```
 
@@ -215,65 +279,17 @@ export function nonceFor(url) {
 }
 ```
 
-### Refreshing with a proof
+### Refreshing through the gateway
+
+The access token lives in memory and the refresh token in the gateway's `HttpOnly` cookie. A
+`401` that names `refresh_htu` is answered with a second proof for that URL.
 
 ```js
-// tokens.js
-import { createProof, nonceFor, rememberNonce } from "./dpop.js";
-
-const TOKEN_ENDPOINT = "https://auth.example.com/oauth/token";
-const CLIENT_ID = "web-app";
-
-let accessToken = null;
-let refreshToken = null;
-let refreshing = null;
-
-export const tokens = {
-    access: () => accessToken,
-
-    set(response) {
-        accessToken = response.access_token;
-        refreshToken = response.refresh_token ?? refreshToken;
-    },
-
-    // concurrent 401s share one refresh
-    refresh() {
-        refreshing ??= refreshOnce().finally(() => (refreshing = null));
-        return refreshing;
-    },
-};
-
-async function refreshOnce() {
-    if (!refreshToken) return false;
-
-    const post = async () =>
-        fetch(TOKEN_ENDPOINT, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/x-www-form-urlencoded",
-                DPoP: await createProof({ method: "POST", url: TOKEN_ENDPOINT, nonce: nonceFor(TOKEN_ENDPOINT) }),
-            },
-            body: new URLSearchParams({
-                grant_type: "refresh_token",
-                refresh_token: refreshToken,
-                client_id: CLIENT_ID,
-            }),
-        });
-
-    let response = await post();
-    rememberNonce(TOKEN_ENDPOINT, response.headers);
-
-    if (response.status === 400 && response.headers.has("DPoP-Nonce")) {
-        const { error } = await response.clone().json().catch(() => ({}));
-        if (error === "use_dpop_nonce") {
-            response = await post();
-            rememberNonce(TOKEN_ENDPOINT, response.headers);
-        }
-    }
-
-    if (!response.ok) return false;
-    tokens.set(await response.json()); // token_type is "DPoP"
-    return true;
+// challenge.js
+export function challengeOf(headers) {
+    const value = headers.get("WWW-Authenticate") ?? "";
+    const param = (name) => value.match(new RegExp(`${name}="([^"]*)"`))?.[1];
+    return { error: param("error"), refreshHtu: param("refresh_htu") };
 }
 ```
 
@@ -283,36 +299,36 @@ A new proof for every request and every retry: a proof is single-use.
 
 ```js
 // api.js
+import { challengeOf } from "./challenge.js";
 import { createProof, nonceFor, rememberNonce } from "./dpop.js";
-import { tokens } from "./tokens.js";
 
-const isNonceChallenge = (response) =>
-    response.headers.has("DPoP-Nonce") &&
-    (response.headers.get("WWW-Authenticate") ?? "").includes("use_dpop_nonce");
+let accessToken = null; // set after sign-in
 
 export async function dpopFetch(input, init = {}) {
-    const request = new Request(input, init);
+    const request = new Request(input, { credentials: "include", ...init });
 
-    const send = async () => {
-        const accessToken = tokens.access();
+    const send = async (refreshHtu) => {
         const headers = new Headers(request.headers);
         headers.set("Authorization", `DPoP ${accessToken}`);
         headers.set(
             "DPoP",
             await createProof({ method: request.method, url: request.url, accessToken, nonce: nonceFor(request.url) }),
         );
+        if (refreshHtu) {
+            headers.set("DPoP-Refresh", await createProof({ method: "POST", url: refreshHtu, nonce: nonceFor(refreshHtu) }));
+        }
 
         const response = await fetch(new Request(request.clone(), { headers }));
-        rememberNonce(request.url, response.headers);
+        rememberNonce(refreshHtu && response.status === 401 ? refreshHtu : request.url, response.headers);
+        accessToken = response.headers.get("X-Access-Token") ?? accessToken;
         return response;
     };
 
     let response = await send();
-    if (response.status === 401 && isNonceChallenge(response)) {
-        response = await send();
-    }
-    if (response.status === 401 && (await tokens.refresh())) {
-        response = await send();
+    for (let retry = 0; retry < 2 && response.status === 401; retry++) {
+        const { error, refreshHtu } = challengeOf(response.headers);
+        if (error !== "use_dpop_nonce" && !refreshHtu) break;
+        response = await send(refreshHtu);
     }
     return response;
 }
@@ -320,49 +336,58 @@ export async function dpopFetch(input, init = {}) {
 // const orders = await dpopFetch("https://api.example.com/orders?page=2").then((r) => r.json());
 ```
 
+The loop retries at most twice: once with the refresh proof, and once more when the
+authorization server asks for a nonce.
+
 ### axios interceptors
 
-The request interceptor signs each request, retries included; the response interceptor
-retries once after a nonce challenge or a refresh.
+The request interceptor signs each request, retries included, and adds the refresh proof when
+the previous answer named `refresh_htu`; the response interceptor keeps the new access token
+and retries.
 
 ```js
 // api.js
 import axios from "axios";
+import { challengeOf } from "./challenge.js";
 import { createProof, nonceFor, rememberNonce } from "./dpop.js";
-import { tokens } from "./tokens.js";
 
-export const api = axios.create({ baseURL: "https://api.example.com" });
+let accessToken = null; // set after sign-in
+
+export const api = axios.create({ baseURL: "https://api.example.com", withCredentials: true });
 
 api.interceptors.request.use(async (config) => {
     const url = new URL(api.getUri(config), location.href);
-    const accessToken = tokens.access();
 
     config.headers.set("Authorization", `DPoP ${accessToken}`);
     config.headers.set(
         "DPoP",
         await createProof({ method: config.method ?? "get", url: url.href, accessToken, nonce: nonceFor(url.href) }),
     );
+    if (config._refreshHtu) {
+        const htu = config._refreshHtu;
+        config.headers.set("DPoP-Refresh", await createProof({ method: "POST", url: htu, nonce: nonceFor(htu) }));
+    }
     return config;
 });
 
 api.interceptors.response.use(
     (response) => {
         rememberNonce(api.getUri(response.config), new Headers(response.headers));
+        accessToken = response.headers["x-access-token"] ?? accessToken;
         return response;
     },
     async (error) => {
         const { config, response } = error;
-        if (!response || config._dpopRetried) throw error;
+        if (!response || response.status !== 401 || (config._dpopRetries ?? 0) >= 2) throw error;
 
         const headers = new Headers(response.headers);
-        rememberNonce(api.getUri(config), headers);
+        const { error: code, refreshHtu } = challengeOf(headers);
+        rememberNonce(config._refreshHtu ?? api.getUri(config), headers);
+        if (code !== "use_dpop_nonce" && !refreshHtu) throw error;
 
-        const nonceChallenge = headers.has("DPoP-Nonce") && (headers.get("WWW-Authenticate") ?? "").includes("use_dpop_nonce");
-        if (response.status === 401 && (nonceChallenge || (await tokens.refresh()))) {
-            config._dpopRetried = true;
-            return api(config); // the request interceptor signs a new proof
-        }
-        throw error;
+        config._dpopRetries = (config._dpopRetries ?? 0) + 1;
+        config._refreshHtu = refreshHtu ?? config._refreshHtu;
+        return api(config); // the request interceptor signs new proofs
     },
 );
 
@@ -463,119 +488,71 @@ class DpopProofs(private val keys: KeyPair = DpopKeys.keyPair()) {
 }
 ```
 
-### Refresh and an OkHttp interceptor
+### An OkHttp interceptor
 
-The token store refreshes with its own proof and a client without the interceptor. The
-interceptor signs every request and retries once after a nonce challenge or a refresh;
-OkHttp's `Authenticator` is not used because its retries skip application interceptors and
-would resend the old proof.
+The interceptor signs every request and answers a `401` that names `refresh_htu` with a second
+proof for that URL; the refresh token stays in the gateway's cookie, kept by OkHttp's
+`CookieJar`. OkHttp's `Authenticator` is not used because its retries skip application
+interceptors and would resend the old proof.
 
 ```kotlin
-import okhttp3.FormBody
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 class Nonces {
     private val byHost = ConcurrentHashMap<String, String>()
     fun of(url: HttpUrl): String? = byHost[url.host]
-    fun remember(response: Response) {
-        response.header("DPoP-Nonce")?.let { byHost[response.request.url.host] = it }
-    }
-}
-
-class TokenStore(
-    private val http: OkHttpClient,
-    private val proofs: DpopProofs,
-    private val nonces: Nonces,
-    private val tokenEndpoint: HttpUrl,
-    private val clientId: String,
-) {
-    @Volatile var accessToken: String = ""
-        private set
-    @Volatile private var refreshToken: String = ""
-
-    fun set(json: JSONObject) {
-        accessToken = json.getString("access_token")
-        refreshToken = json.optString("refresh_token", refreshToken)
-    }
-
-    @Synchronized
-    fun refresh(failedToken: String): Boolean {
-        if (accessToken != failedToken) return true // another thread already refreshed
-        if (refreshToken.isEmpty()) return false
-
-        fun post(): Response {
-            val form = FormBody.Builder()
-                .add("grant_type", "refresh_token")
-                .add("refresh_token", refreshToken)
-                .add("client_id", clientId)
-                .build()
-            val request = Request.Builder()
-                .url(tokenEndpoint)
-                .header("DPoP", proofs.create("POST", tokenEndpoint, nonce = nonces.of(tokenEndpoint)))
-                .post(form)
-                .build()
-            return http.newCall(request).execute().also(nonces::remember)
-        }
-
-        var response = post()
-        if (response.code == 400 && response.header("DPoP-Nonce") != null) { // use_dpop_nonce
-            response.close()
-            response = post()
-        }
-        response.use {
-            if (!it.isSuccessful) return false
-            set(JSONObject(it.body?.string() ?: return false))
-            return true
-        }
+    fun remember(url: HttpUrl, response: Response) {
+        response.header("DPoP-Nonce")?.let { byHost[url.host] = it }
     }
 }
 
 class DpopInterceptor(
     private val proofs: DpopProofs,
-    private val tokens: TokenStore,
     private val nonces: Nonces,
+    @Volatile var accessToken: String, // set after sign-in
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
+        var refreshHtu: HttpUrl? = null
+        var response = send(chain, request, null)
 
-        var token = tokens.accessToken
-        var response = chain.proceed(sign(request, token))
+        repeat(2) {
+            if (response.code != 401) return response
+            val challenge = response.header("WWW-Authenticate").orEmpty()
+            refreshHtu = param(challenge, "refresh_htu")?.toHttpUrl() ?: refreshHtu
+            if (param(challenge, "error") != "use_dpop_nonce" && param(challenge, "refresh_htu") == null) return response
 
-        if (response.code == 401 && isNonceChallenge(response)) {
             response.close()
-            response = chain.proceed(sign(request, token))
-        }
-        if (response.code == 401 && tokens.refresh(token)) {
-            response.close()
-            token = tokens.accessToken
-            response = chain.proceed(sign(request, token))
+            response = send(chain, request, refreshHtu)
         }
         return response
     }
 
-    private fun sign(request: Request, token: String): Request =
-        request.newBuilder()
+    private fun send(chain: Interceptor.Chain, request: Request, refreshHtu: HttpUrl?): Response {
+        val token = accessToken
+        val signed = request.newBuilder()
             .header("Authorization", "DPoP $token")
             .header("DPoP", proofs.create(request.method, request.url, token, nonces.of(request.url)))
-            .build()
+        refreshHtu?.let { signed.header("DPoP-Refresh", proofs.create("POST", it, nonce = nonces.of(it))) }
 
-    private fun isNonceChallenge(response: Response): Boolean {
-        nonces.remember(response)
-        return response.header("DPoP-Nonce") != null &&
-            response.header("WWW-Authenticate").orEmpty().contains("use_dpop_nonce")
+        val response = chain.proceed(signed.build())
+        nonces.remember(if (refreshHtu != null && response.code == 401) refreshHtu else request.url, response)
+        response.header("X-Access-Token")?.let { accessToken = it }
+        return response
     }
+
+    private fun param(challenge: String, name: String): String? =
+        Regex("""$name="([^"]*)"""").find(challenge)?.groupValues?.get(1)
 }
 
 // val proofs = DpopProofs()
-// val nonces = Nonces()
-// val tokens = TokenStore(OkHttpClient(), proofs, nonces, "https://auth.example.com/oauth/token".toHttpUrl(), "mobile-app")
-// val api = OkHttpClient.Builder().addInterceptor(DpopInterceptor(proofs, tokens, nonces)).build()
+// val dpop = DpopInterceptor(proofs, Nonces(), accessToken = signedInToken)
+// val api = OkHttpClient.Builder().cookieJar(persistentCookieJar).addInterceptor(dpop).build()
 ```
 
 ## JVM (Java)
@@ -694,17 +671,22 @@ public final class Dpop {
 // var response = dpop.send(HttpClient.newHttpClient(), HttpRequest.newBuilder().GET(), "GET", uri, accessToken);
 ```
 
-The refresh request follows the same shape: `POST` to the token endpoint with
-`dpop.proof("POST", tokenEndpoint, null)` (no `ath`) and the form body of
-[Refresh Tokens](#refresh-tokens).
+To refresh through the gateway, repeat a request answered with a `refresh_htu` challenge,
+adding `DPoP-Refresh` with `dpop.proof("POST", URI.create(refreshHtu), null)` (no `ath`),
+and keep the access token of the `X-Access-Token` answer. Without a `refresh` block, send the
+same proof to the token endpoint with the form body of [Refresh Tokens](#refresh-tokens).
 
 ## Checklist
 
 - One key pair per client installation, kept for as long as its refresh token lives.
 - A new proof for every request and every retry; never reuse one.
 - `htu` without query or fragment; `htm` in upper case.
-- `ath` on requests to the API, not on requests to the token endpoint.
+- `ath` on requests to the API, not on proofs for the token endpoint (`DPoP-Refresh`).
 - Synchronized clocks: Ophan accepts proofs up to 5 minutes old or ahead.
-- The `Authorization` source without a `Bearer` prefix, and CORS that allows `DPoP`.
+- CORS that allows `DPoP` and `DPoP-Refresh`, and exposes `WWW-Authenticate`, `DPoP-Nonce`
+  and the header the new access token is injected into.
+- A custom `sources` block keeps the `DPoP` scheme: `header { name = "Authorization" }`
+  without a prefix. A token read from a cookie or a header without a scheme is a DPoP token
+  when the request carries a `DPoP` proof.
 
 The full protocol is in [RFC 9449](https://datatracker.ietf.org/doc/html/rfc9449).

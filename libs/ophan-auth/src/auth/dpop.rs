@@ -42,8 +42,10 @@ pub struct DpopProofClaims {
     /// Issued-at timestamp.
     pub iat: usize,
     /// Hash of the associated access token (base64url-encoded).
-    /// RFC 9449 §4.2: Required when the DPoP proof is bound to an access token.
-    pub ath: String,
+    /// RFC 9449 §4.2: Required when the DPoP proof is bound to an access token, absent in a
+    /// proof for the token endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ath: Option<String>,
     /// RFC 9449 §4.3: Nonce provided by the server in the DPoP-Nonce response header.
     /// When present, the server MUST validate it matches the expected nonce.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,7 +85,7 @@ mod tests {
             htm: "GET".into(),
             htu: "https://example.com/resource".into(),
             iat: 1234567890,
-            ath: "abc123".into(),
+            ath: Some("abc123".into()),
             nonce: Some("server-nonce".into()),
         };
 
@@ -104,7 +106,7 @@ mod tests {
             htm: "POST".into(),
             htu: "https://example.com/token".into(),
             iat: 1234567890,
-            ath: "def456".into(),
+            ath: None,
             nonce: None,
         };
 

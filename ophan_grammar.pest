@@ -348,9 +348,10 @@ source_name = { "name" ~ "=" ~ string }
 source_prefix = { "prefix" ~ "=" ~ string }
 
 refresh_block = { "refresh" ~ "{" ~ refresh_body* ~ "}" }
-refresh_body = _{ sources_block | inject_block | refresh_enabled | refresh_endpoint }
+refresh_body = _{ sources_block | inject_block | refresh_enabled | refresh_endpoint | refresh_dpop_header }
 refresh_enabled = { "enabled" ~ "=" ~ boolean }
 refresh_endpoint = { "endpoint" ~ "=" ~ string }
+refresh_dpop_header = { "dpop_header" ~ "=" ~ string }
 
 // Inject block (token injection after refresh)
 inject_block = { "inject" ~ "{" ~ inject_target* ~ "}" }

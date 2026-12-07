@@ -54,7 +54,7 @@ cd deploy/swarm && docker stack deploy -c docker-stack.yml edge
 ```
 
 Rolling updates start the new task before stopping the old one (`order: start-first`),
-wait for the health check (`httpcheck` on `/readyz`), and roll back on failure. This needs the published port in
+wait for the health check (`ophan --probe` on `/readyz`), and roll back on failure. This needs the published port in
 `ingress` mode; with `mode: host` use `order: stop-first` and spread the replicas over
 several nodes behind an external load balancer. Long-lived WebSocket or gRPC streams are
 closed at the end of the grace period and must reconnect.

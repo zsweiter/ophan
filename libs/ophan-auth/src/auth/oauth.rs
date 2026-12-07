@@ -36,7 +36,7 @@ use std::{
 
 use super::{OidcConfiguration, TokenRequest, TokenResponse};
 use crate::config::{AuthConfig, AuthMode};
-use crate::error::{Error, Result};
+use crate::error::{DpopError, Error, Result};
 
 /// Fallback TTL applied to a cached key set or discovery document when the
 /// upstream response does not include a `Cache-Control: max-age` directive.
@@ -345,11 +345,14 @@ impl OAuthClient {
                 error: String,
             }
 
+            let nonce = response.headers().get("dpop-nonce").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let code = serde_json::from_slice::<OAuthError>(&response.bytes()).ok().map(|e| e.error);
-            return Err(match code.as_deref() {
-                Some("invalid_grant") => Error::RefreshRejected,
-                Some(code) => Error::ProviderStatus(format!("{} {code}", status.as_u16())),
-                None => Error::ProviderStatus(status.as_u16().to_string()),
+            return Err(match (code.as_deref(), nonce) {
+                (Some("use_dpop_nonce"), Some(nonce)) => Error::DpopNonce(nonce),
+                (Some("invalid_dpop_proof"), _) => Error::Dpop(DpopError::ProviderRejectedProof),
+                (Some("invalid_grant"), _) => Error::RefreshRejected,
+                (Some(code), _) => Error::ProviderStatus(format!("{} {code}", status.as_u16())),
+                (None, _) => Error::ProviderStatus(status.as_u16().to_string()),
             });
         }
 
@@ -358,7 +361,7 @@ impl OAuthClient {
 
     /// Determines the token endpoint to use for `config`, per the resolution
     /// order documented on [`Self::request_token`].
-    async fn resolve_token_endpoint<'a>(&'a self, config: &'a AuthConfig) -> Result<Cow<'a, str>> {
+    pub async fn resolve_token_endpoint<'a>(&'a self, config: &'a AuthConfig) -> Result<Cow<'a, str>> {
         let client = config.oauth_client.as_ref();
         if let Some(endpoint) = client.and_then(|c| c.token_endpoint.as_deref()) {
             return Ok(Cow::Borrowed(endpoint));

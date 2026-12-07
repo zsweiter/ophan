@@ -25,12 +25,29 @@ impl Probe {
         }
     }
 
+    /// Path of the probe under the `health` prefix.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Live => "/livez",
+            Self::Ready => "/readyz",
+            Self::Startup => "/startupz",
+        }
+    }
+
     fn from_suffix(suffix: &str) -> Option<Self> {
-        match suffix {
-            "/livez" => Some(Self::Live),
-            "/readyz" => Some(Self::Ready),
-            "/startupz" => Some(Self::Startup),
-            _ => None,
+        [Self::Live, Self::Ready, Self::Startup].into_iter().find(|probe| probe.suffix() == suffix)
+    }
+}
+
+impl std::str::FromStr for Probe {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "live" => Ok(Self::Live),
+            "ready" => Ok(Self::Ready),
+            "startup" => Ok(Self::Startup),
+            _ => Err(format!("unknown probe '{name}', expected live, ready or startup")),
         }
     }
 }

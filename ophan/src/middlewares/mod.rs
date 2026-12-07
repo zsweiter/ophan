@@ -9,7 +9,7 @@ use std::net::IpAddr;
 
 use crate::{
     middlewares::{
-        auth::{AuthContext, AuthMiddleware},
+        auth::{AuthChallenge, AuthContext, AuthMiddleware},
         cors::{CorsContext, CorsMiddleware},
         helmet::{Helmet, HelmetConfig},
         limiter::{LimiterIdentifier, MemoryRateLimiter, RateLimitContext, RateLimitMiddleware},
@@ -31,6 +31,8 @@ pub struct PolicyContext {
     pub waf: Option<WafContext>,           // stage 2
     pub limiter: Option<RateLimitContext>, // stage 3
     pub auth: Option<Box<AuthContext>>,    // stage 4
+    /// `WWW-Authenticate` challenge of a request the auth policy refused.
+    pub auth_challenge: Option<Box<AuthChallenge>>,
 }
 
 /// What the policies of a request read and record: who the client is, the outcome of each
@@ -191,10 +193,14 @@ impl Pipeline {
     pub async fn on_upstream_request(
         &self,
         upstream_request: &mut RequestParts,
-        _route: &HttpRoute,
+        route: &HttpRoute,
         ctx: &PolicyContext,
     ) -> Result<(), pingora::BError> {
         upstream_request.remove_header(&X_USER_CLAIMS);
+
+        if let Some(auth_config) = route.auth_policy.as_deref() {
+            upstream_request.remove_header(&auth_config.dpop_refresh_header);
+        }
 
         if let Some(auth) = ctx.auth.as_ref() {
             let header_value = auth
@@ -228,6 +234,10 @@ impl Pipeline {
             && let Some(auth_config) = route.and_then(|r| r.auth_policy.as_deref())
         {
             self.auth_middleware.prepare_response(response, auth_config, auth);
+        }
+
+        if let Some(challenge) = ctx.auth_challenge.as_deref() {
+            challenge.apply(response);
         }
 
         vary.merge_into(response);

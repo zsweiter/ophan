@@ -1,4 +1,5 @@
 pub mod error;
+pub mod probe;
 pub mod xdp;
 
 #[cfg(feature = "upgrade")]

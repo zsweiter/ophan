@@ -253,7 +253,7 @@ async fn test_refresh_session_no_client_config() {
     };
 
     let service = make_service();
-    let result = service.refresh_session(&config, "some-token", None).await;
+    let result = service.refresh_session(&config, "some-token").await;
     assert!(matches!(result, Err(Error::ClientNotConfigured)));
 }
 
@@ -277,7 +277,7 @@ async fn test_refresh_session_disabled() {
     };
 
     let service = make_service();
-    let result = service.refresh_session(&config, "some-token", None).await;
+    let result = service.refresh_session(&config, "some-token").await;
     assert!(matches!(result, Err(Error::RefreshFlowDisabled)));
 }
 
@@ -786,7 +786,7 @@ async fn test_refresh_session_success() {
     };
 
     let service = make_service();
-    let result = service.refresh_session(&config, "old-refresh-token", None).await;
+    let result = service.refresh_session(&config, "old-refresh-token").await;
     let refreshed = result.expect("refresh should succeed");
     assert_eq!(refreshed.claims.sub.as_deref(), Some("user-42"));
     assert_eq!(refreshed.response.access_token, new_access_token);
@@ -833,10 +833,7 @@ async fn test_refresh_session_finds_the_token_endpoint_in_the_issuer_discovery()
         key_cache_ttl: None,
     };
 
-    let refreshed = make_service()
-        .refresh_session(&config, "refresh-token", None)
-        .await
-        .expect("refresh should succeed");
+    let refreshed = make_service().refresh_session(&config, "refresh-token").await.expect("refresh should succeed");
     assert_eq!(refreshed.response.access_token, new_access_token);
     token.assert();
 }
@@ -869,7 +866,7 @@ async fn test_refresh_session_provider_error() {
     };
 
     let service = make_service();
-    let result = service.refresh_session(&config, "expired-refresh-token", None).await;
+    let result = service.refresh_session(&config, "expired-refresh-token").await;
     let err = result.unwrap_err();
     assert!(
         matches!(err.resolve(), Error::ProviderStatus(s) if s == "401 invalid_client"),
@@ -892,7 +889,7 @@ async fn test_rejected_refresh_token_is_401() {
     let service = make_service();
     let config = refresh_config(server.url("/token"));
 
-    let err = service.refresh_session(&config, "expired-refresh-token", None).await.unwrap_err();
+    let err = service.refresh_session(&config, "expired-refresh-token").await.unwrap_err();
     assert!(matches!(err.resolve(), Error::RefreshRejected), "{err}");
     assert_eq!(err.status_code(), 401);
 }
@@ -908,7 +905,7 @@ async fn test_provider_error_without_oauth_body_is_502() {
     let service = make_service();
     let config = refresh_config(server.url("/token"));
 
-    let err = service.refresh_session(&config, "refresh-token", None).await.unwrap_err();
+    let err = service.refresh_session(&config, "refresh-token").await.unwrap_err();
     assert!(matches!(err.resolve(), Error::ProviderStatus(s) if s == "503"), "{err}");
     assert_eq!(err.status_code(), 502);
 }
@@ -1279,7 +1276,7 @@ async fn test_concurrent_refreshes_are_coalesced() {
         .map(|_| {
             let service = Arc::clone(&service);
             let config = Arc::clone(&config);
-            tokio::spawn(async move { service.refresh_session(&config, "shared-refresh-token", None).await })
+            tokio::spawn(async move { service.refresh_session(&config, "shared-refresh-token").await })
         })
         .collect::<Vec<_>>();
 
@@ -1291,7 +1288,7 @@ async fn test_concurrent_refreshes_are_coalesced() {
     }
     mock.assert_calls(1);
 
-    let late = service.refresh_session(&config, "shared-refresh-token", None).await;
+    let late = service.refresh_session(&config, "shared-refresh-token").await;
     assert!(late.is_ok());
     mock.assert_calls(1);
 }
@@ -1308,7 +1305,7 @@ async fn test_failed_refresh_is_not_retried_immediately() {
     let config = refresh_config(server.url("/token"));
 
     for _ in 0..5 {
-        let result = service.refresh_session(&config, "bad-refresh-token", None).await;
+        let result = service.refresh_session(&config, "bad-refresh-token").await;
         assert!(matches!(result.as_ref().map_err(Error::resolve), Err(Error::RefreshRejected)));
     }
     mock.assert_calls(1);
@@ -1330,7 +1327,7 @@ async fn test_refreshed_access_token_is_validated() {
         }));
     });
 
-    let result = make_service().refresh_session(&refresh_config(server.url("/token")), "refresh", None).await;
+    let result = make_service().refresh_session(&refresh_config(server.url("/token")), "refresh").await;
     assert!(matches!(resolved(&result), Some(Error::InvalidToken(_))), "got: {result:?}");
 }
 
@@ -1362,11 +1359,11 @@ async fn test_opaque_refreshed_access_token_uses_id_token_claims() {
     let service = make_service();
     let config = refresh_config(server.url("/token"));
 
-    let refreshed = service.refresh_session(&config, "with-id-token", None).await.expect("id_token claims must be used");
+    let refreshed = service.refresh_session(&config, "with-id-token").await.expect("id_token claims must be used");
     assert_eq!(refreshed.claims.sub.as_deref(), Some("user-42"));
     assert_eq!(refreshed.response.access_token, "opaque-access-token");
 
-    let result = service.refresh_session(&config, "without-id-token", None).await;
+    let result = service.refresh_session(&config, "without-id-token").await;
     assert!(matches!(result, Err(Error::InvalidToken(_))));
 }
 
