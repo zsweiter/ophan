@@ -20,7 +20,7 @@ impl AuthChallenge {
         if let Some(error) = error {
             push_param(&mut value, "error", error);
         }
-        
+
         Self::new(&value, None)
     }
 
@@ -36,7 +36,7 @@ impl AuthChallenge {
         if let Some(htu) = refresh_htu {
             push_param(&mut value, "refresh_htu", htu);
         }
-        
+
         Self::new(&value, nonce)
     }
 

@@ -3055,8 +3055,9 @@ mod tests {
         // The socket file mode is the sole access control on a unix listener (firewall
         // is rejected there): an omitted `permissions` must be a compile error instead
         // of silently falling back to the listener default mode.
-        let (_, errors) =
-            listener_from(r#"listener "uds" { address = "unix:/run/ophan.sock" trusted_proxies { real_ip_header = "X-Forwarded-For" } }"#);
+        let (_, errors) = listener_from(
+            r#"listener "uds" { address = "unix:/run/ophan.sock" trusted_proxies { real_ip_header = "X-Forwarded-For" } }"#,
+        );
         assert!(fatal(&errors).iter().any(|e| e.contains("unix sockets authorize with `permissions`")));
     }
 

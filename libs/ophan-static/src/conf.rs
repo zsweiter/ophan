@@ -72,7 +72,10 @@ impl ServeConfig {
         // excluded, because a plain `false` would serve or list a file the operator
         // wrote the exclusion for.
         self.skip_patterns.as_ref().is_some_and(|p| {
-            matches!(p.check(path.as_ref().as_os_str().as_encoded_bytes()), MatchOutcome::Match | MatchOutcome::Aborted)
+            matches!(
+                p.check(path.as_ref().as_os_str().as_encoded_bytes()),
+                MatchOutcome::Match | MatchOutcome::Aborted
+            )
         })
     }
 }

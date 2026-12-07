@@ -418,9 +418,7 @@ impl DpopValidator {
     fn record(&self, proof: &VerifiedProof) -> Result<(), Error> {
         let issued_at = u64::try_from(proof.claims.iat).unwrap_or(u64::MAX);
         let expires_at = issued_at.saturating_add(MAX_PROOF_AGE_SECS).saturating_add(1);
-        self.replay
-            .insert(&proof.jkt, &proof.claims.jti, expires_at, proof.now)
-            .map_err(Error::Dpop)
+        self.replay.insert(&proof.jkt, &proof.claims.jti, expires_at, proof.now).map_err(Error::Dpop)
     }
 }
 
