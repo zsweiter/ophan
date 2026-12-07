@@ -4,9 +4,9 @@ pub mod crypto;
 mod error;
 mod serialization;
 
+use dashmap::DashMap;
 use jsonwebtoken::{AlgorithmFamily, DecodingKey, decode_header};
 use sha2::{Digest, Sha256};
-use dashmap::DashMap;
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -311,7 +311,12 @@ impl AuthService {
         self.dpop_validator.validate_token_request(refresh.refresh_proof, &cnf.jkt, &endpoint)?;
 
         let response = self
-            .shared_refresh(config, refresh.refresh_token, Some((&cnf.jkt, refresh.refresh_proof)), principal)
+            .shared_refresh(
+                config,
+                refresh.refresh_token,
+                Some((&cnf.jkt, refresh.refresh_proof)),
+                principal,
+            )
             .await?;
         if response.token_type != TokenType::DPoP {
             return Err(Error::Dpop(DpopError::RefreshedTokenUnbound));
@@ -344,8 +349,7 @@ impl AuthService {
         if self.refresh_client_permits.len() >= MAX_TRACKED_REFRESH_CLIENTS {
             // Reclaim fully idle entries: an in-flight refresh holds a permit, so a
             // semaphore with all its permits available has no live refresh.
-            self.refresh_client_permits
-                .retain(|_, sem| sem.available_permits() >= REFRESH_PER_CLIENT);
+            self.refresh_client_permits.retain(|_, sem| sem.available_permits() >= REFRESH_PER_CLIENT);
         }
         if self.refresh_client_permits.len() >= MAX_TRACKED_REFRESH_CLIENTS {
             return None;

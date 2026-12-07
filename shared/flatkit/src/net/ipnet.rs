@@ -439,7 +439,7 @@ impl FromStr for IpNet {
                 if prefix > 128 {
                     return Err(CidrParseError::InvalidPrefixLength { prefix, max: 128 });
                 }
-                
+
                 Ok(IpNet::V6(Ipv6Net { addr: v6, prefix }))
             },
         }

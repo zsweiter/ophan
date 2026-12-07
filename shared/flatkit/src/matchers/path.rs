@@ -431,7 +431,9 @@ impl PathMatcherSet {
         };
 
         match fast {
-            FastPath::SingleLiteral(lit) => (input.as_ref() == lit.as_ref()).then_some(MatchOutcome::Match).unwrap_or(MatchOutcome::NoMatch),
+            FastPath::SingleLiteral(lit) => {
+                (input.as_ref() == lit.as_ref()).then_some(MatchOutcome::Match).unwrap_or(MatchOutcome::NoMatch)
+            },
             FastPath::Exact(set) => set.contains(input.as_ref()).then_some(MatchOutcome::Match).unwrap_or(MatchOutcome::NoMatch),
             FastPath::General => self.matches_backtrack(input.as_ref()),
         }

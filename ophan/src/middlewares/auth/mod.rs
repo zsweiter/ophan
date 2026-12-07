@@ -308,6 +308,7 @@ impl AuthMiddleware {
 
     /// Refreshes a DPoP session whose access token expired. Without the proof for the token
     /// endpoint, the client is told where to sign it (`refresh_htu`) and asked to retry.
+    #[allow(clippy::too_many_arguments)]
     async fn refresh_dpop_session(
         &self,
         request: &RequestParts,
