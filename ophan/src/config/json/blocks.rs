@@ -306,6 +306,8 @@ pub struct RawRouteTimeouts {
     pub read: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "humantime_serde::option")]
     pub send: Option<Duration>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "humantime_serde::option")]
+    pub tunnel: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +326,7 @@ pub struct RawUriRewrite<'a> {
     pub strip_prefix: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_suffix: Option<&'a str>,
+    #[serde(borrow, default, with = "pairs_map")]
     pub replaces: Vec<(&'a str, &'a str)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trailing_slash: Option<&'a str>,
@@ -332,6 +335,7 @@ pub struct RawUriRewrite<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct RawHeadersOps<'a> {
+    #[serde(borrow, default, with = "pairs_map")]
     pub set: Vec<(&'a str, &'a str)>,
     pub remove: Vec<&'a str>,
 }
@@ -407,8 +411,8 @@ impl<'a> RawPolicy<'a> {
 pub struct RawAuthConfig<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audience: Option<&'a str>,
+    #[serde(borrow, default, skip_serializing_if = "Vec::is_empty")]
+    pub audiences: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -562,4 +566,43 @@ pub struct RawWafRule<'a> {
     pub when: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<&'a str>,
+}
+/// `{ "from": "to", … }` read into ordered pairs, for fields where several entries apply in order.
+mod pairs_map {
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    use serde::de::{MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(pairs: &[(&str, &str)], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(pairs.len()))?;
+        for (key, value) in pairs {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de: 'a, 'a, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(&'a str, &'a str)>, D::Error> {
+        struct Pairs<'a>(PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for Pairs<'a> {
+            type Value = Vec<(&'a str, &'a str)>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an object of string values")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut pairs = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(entry) = map.next_entry::<&'de str, &'de str>()? {
+                    pairs.push(entry);
+                }
+                Ok(pairs)
+            }
+        }
+
+        deserializer.deserialize_map(Pairs(PhantomData))
+    }
 }

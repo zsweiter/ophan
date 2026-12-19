@@ -1114,6 +1114,7 @@ fn oidc_discovery(server: &httpmock::MockServer, issuer: &str) -> serde_json::Va
         "jwks_uri": server.url("/.well-known/jwks.json"),
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256", "ES256"],
     })
 }
 
@@ -1184,6 +1185,37 @@ async fn test_oidc_rejects_symmetric_algorithms() {
         Some(Error::UnsupportedAlgorithm(jsonwebtoken::Algorithm::HS256))
     ));
     discovery.assert_calls(0);
+}
+
+#[tokio::test]
+async fn test_oidc_rejects_algorithms_the_discovery_does_not_list() {
+    let server = httpmock::MockServer::start();
+    let (token, jwk) = sign_es256(&make_claims(), TEST_KID);
+
+    let mut discovery = oidc_discovery(&server, TEST_ISS);
+    discovery["id_token_signing_alg_values_supported"] = serde_json::json!(["RS256"]);
+    server.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/.well-known/openid-configuration");
+        then.status(200).json_body(discovery);
+    });
+    let jwks = server.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/.well-known/jwks.json");
+        then.status(200).json_body(serde_json::json!({ "keys": [jwk] }));
+    });
+
+    let config = oidc_config(&server, TEST_ISS);
+    let result = make_service()
+        .authenticate(
+            &config,
+            RawToken { ttype: TokenType::Bearer, token: &token },
+            no_dpop_context(),
+        )
+        .await;
+    assert!(matches!(
+        resolved(&result),
+        Some(Error::UnsupportedAlgorithm(jsonwebtoken::Algorithm::ES256))
+    ));
+    jwks.assert_calls(0);
 }
 
 #[tokio::test]

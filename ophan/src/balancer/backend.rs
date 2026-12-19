@@ -282,15 +282,6 @@ impl Backend {
             peer.options.h2_ping_interval = Some(Duration::from_secs(30));
         }
 
-        if self.protocol.allow_websocket_upgrade() {
-            // For WebSocket upgrade, we must use HTTP/1.1 to support the Upgrade header.
-            peer.options.alpn = ALPN::H1;
-
-            peer.options.read_timeout = Some(Duration::from_secs(86400)); // 24h
-            peer.options.write_timeout = Some(Duration::from_secs(86400));
-            peer.options.idle_timeout = Some(Duration::from_secs(15));
-        }
-
         Ok(peer)
     }
 }

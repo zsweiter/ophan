@@ -50,12 +50,12 @@
                         {
                             "endpoint": "127.0.0.1:8081",
                             "weight": 2,
-                            "protocol": "http"
+                            "protocol": "http1"
                         },
                         {
                             "endpoint": "127.0.0.1:8082",
                             "weight": 1,
-                            "protocol": "http"
+                            "protocol": "http1"
                         }
                     ],
                     "security": {
@@ -101,7 +101,7 @@
                     "path": "/api/v1",
                     "hosts": ["api.example.com"],
                     "methods": ["GET", "POST", "PUT"],
-                    "protocols": ["https"],
+                    "protocols": ["http1", "http2"],
                     "backend": {
                         "type": "upstream",
                         "name": "api_backend"
@@ -148,22 +148,22 @@
                     "rewrite": {
                         "strip_prefix": "/api/v1",
                         "strip_suffix": null,
-                        "replaces": [["/v1/users", "/users_v1"]],
+                        "replaces": { "/v1/users": "/users_v1" },
                         "trailing_slash": "remove"
                     },
                     "inbound_headers": {
                         "opts": {
-                            "set": [["X-Gateway-ID", "ophan-01"]],
+                            "set": { "X-Gateway-ID": "ophan-01" },
                             "remove": ["Server"]
                         },
                         "upstream": {
-                            "set": [["X-Forwarded-Proto", "https"]],
+                            "set": { "X-Forwarded-Proto": "https" },
                             "remove": ["X-Internal-Token"]
                         }
                     },
                     "outbound_headers": {
                         "opts": {
-                            "set": [["X-Frame-Options", "DENY"]],
+                            "set": { "X-Frame-Options": "DENY" },
                             "remove": ["X-Powered-By"]
                         },
                         "upstream": {
@@ -176,7 +176,7 @@
                     "path": "/static",
                     "hosts": ["example.com"],
                     "methods": ["GET"],
-                    "protocols": ["http", "https"],
+                    "protocols": ["http1", "http2"],
                     "backend": {
                         "type": "static",
                         "root": "/var/www/static",
@@ -215,7 +215,7 @@
                     "name": "jwt_auth",
                     "config": {
                         "issuer": "https://auth.example.com",
-                        "audience": "api_resource",
+                        "audiences": ["api_resource"],
                         "client_id": "ophan_proxy",
                         "mode": {
                             "type": "jwks",

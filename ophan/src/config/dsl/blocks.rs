@@ -573,6 +573,7 @@ pub struct RawRouteTimeouts {
     pub connect: Option<Duration>,
     pub read: Option<Duration>,
     pub send: Option<Duration>,
+    pub tunnel: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -717,7 +718,9 @@ impl<'a> RawPolicy<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct RawAuthConfig<'a> {
     pub issuer: Option<&'a str>,
-    pub audience: Option<&'a str>,
+    pub audiences: Vec<&'a str>,
+    /// Set when the audiences came from the deprecated `audience = "…"` field.
+    pub audience_legacy: bool,
     pub client_id: Option<&'a str>,
     pub client_secret: Option<RawSecretValue<'a>>,
     pub mode: Option<RawAuthMode<'a>>,

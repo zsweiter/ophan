@@ -8,7 +8,7 @@ version: "3.8"
 
 services:
     ophan:
-        image: ghcr.io/zsweiter/ophan:0.2.2
+        image: ghcr.io/zsweiter/ophan:0.2.3
         command: ["-c", "/etc/ophan/master.conf"]
         ports:
             # Ingress mode lets the new task start next to the old one (order: start-first);

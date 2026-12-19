@@ -21,7 +21,7 @@ needs to know where the authorization server is.
 ```hcl
 policy auth "api" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 
     dpop_proof = "required"   # auto | required | disabled
 }
@@ -32,6 +32,9 @@ policy auth "api" {
 | `auto` (default)  | Accepted with a valid `DPoP` proof   | Accepted, unless the token is DPoP-bound (`cnf.jkt`)      |
 | `required`        | Accepted with a valid `DPoP` proof   | Rejected                                                  |
 | `disabled`        | Rejected                             | Accepted, unless the token is DPoP-bound                  |
+
+Any other value is a configuration error. A route can tighten or relax the policy with
+`auth extends "<policy>" { dpop_proof = "required" }`.
 
 Without a `sources` block the token is read from `Authorization` with either scheme. A
 `sources` block replaces that default: declare `header { name = "Authorization" }` without a
@@ -72,7 +75,7 @@ it and pass the proof on, so the token endpoint stays configured in one place: t
 ```hcl
 policy auth "api" {
     issuer    = "https://auth.example.com"
-    audience  = "api"
+    audiences = ["api"]
     client_id = "web-app"
 
     refresh {

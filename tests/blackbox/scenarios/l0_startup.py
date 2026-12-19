@@ -79,31 +79,31 @@ routes { path "/*" { backend = upstream("api") } }""",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api" mode = "jwks" }""",
+policy auth "a" { issuer = "https://i.test" audiences = ["api"] mode = "jwks" }""",
             "'mode' is a block",
             id="auth mode assignment",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api" mode "jwks" { } }""",
+policy auth "a" { issuer = "https://i.test" audiences = ["api"] mode "jwks" { } }""",
             "needs algorithms",
             id="jwks without algorithms",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api" mode "static" { key = "a2V5" } }""",
+policy auth "a" { issuer = "https://i.test" audiences = ["api"] mode "static" { key = "a2V5" } }""",
             "needs alg",
             id="static without alg",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api" mode "jwks" { algorithms = ["RS265"] } }""",
+policy auth "a" { issuer = "https://i.test" audiences = ["api"] mode "jwks" { algorithms = ["RS265"] } }""",
             "RS265",
             id="unknown jwks algorithm",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api" allow_origins = ["*"] }""",
+policy auth "a" { issuer = "https://i.test" audiences = ["api"] allow_origins = ["*"] }""",
             "does not take 'allow_origins'",
             id="unknown auth key",
         ),
@@ -146,14 +146,14 @@ headers { response_egress { set = { "Set-Cookie" = "a=1" } } } } }""",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api"
+policy auth "a" { issuer = "https://i.test" audiences = ["api"]
     mode "static" { key = file("/nonexistent/bb-key") alg = "HS256" } }""",
             "/nonexistent/bb-key",
             id="missing secret file",
         ),
         pytest.param(
             """routes { path "/*" { backend = static("${DIR}") } }
-policy auth "a" { issuer = "https://i.test" audience = "api" mode "static" { key = env("BB_KEY", hex) alg = "HS256" } }""",
+policy auth "a" { issuer = "https://i.test" audiences = ["api"] mode "static" { key = env("BB_KEY", hex) alg = "HS256" } }""",
             "unknown secret format 'hex'",
             id="unknown secret format",
         ),
@@ -299,6 +299,7 @@ def test_stale_unix_socket_is_replaced(spawn, tmp_path):
     assert path.exists()
 
     ophan = spawn(unix_listener(str(path))).wait_ready()
+    assert path.stat().st_mode & 0o777 == 0o600, "without permissions the socket is owner only"
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(path))
     assert ophan.stop() == 0

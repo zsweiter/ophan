@@ -1,5 +1,9 @@
 """Level 1: requests reach the upstream intact and upstream failures become the right status."""
 
+import base64
+import hashlib
+import socket
+import threading
 import time
 
 import pytest
@@ -351,3 +355,128 @@ routes {{ path "/*" {{ backend = upstream("api") }} }}"""
     with Conn.open(ophan.http) as conn:
         assert conn.send(Request.get("/a").keep_alive()).status == 200
         assert conn.send(Request.get("/b").keep_alive()).status == 200
+
+
+class WebSocketEcho:
+    """Upstream that accepts a WebSocket upgrade and echoes what it gets, never speaking first."""
+
+    def __init__(self) -> None:
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.address = f"127.0.0.1:{self.server.getsockname()[1]}"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        with conn:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                head += chunk
+            key = next(
+                line.split(b":", 1)[1].strip()
+                for line in head.split(b"\r\n")
+                if line.lower().startswith(b"sec-websocket-key:")
+            )
+            accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            conn.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+            )
+            while data := conn.recv(4096):
+                conn.sendall(data)
+
+    def close(self) -> None:
+        self.server.close()
+
+
+def open_tunnel(port: int) -> socket.socket:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    sock.sendall(
+        b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = sock.recv(4096)
+        assert chunk, f"closed before the upgrade answer: {head!r}"
+        head += chunk
+    assert head.startswith(b"HTTP/1.1 101"), head
+    return sock
+
+
+def echo_after(sock: socket.socket, silence: float) -> bytes:
+    """Waits `silence` seconds with no traffic either way, then sends a frame and reads the echo."""
+    time.sleep(silence)
+    try:
+        sock.sendall(b"\x81\x84abcd" + bytes(b ^ m for b, m in zip(b"ping", b"abcd", strict=True)))
+        return sock.recv(4096)
+    except OSError:
+        return b""
+
+
+@pytest.mark.parametrize("protocol", ["http1", "websocket", "http2"])
+def test_websocket_tunnel_outlives_the_read_timeout(start, protocol):
+    """An idle upgraded tunnel is kept past timeouts.read, and goes over HTTP/1.1 whatever the server protocol."""
+    ws = WebSocketEcho()
+    try:
+        ophan = start(
+            f"""upstreams {{ upstream "ws" {{ static_servers = [{{ endpoint = "{ws.address}", protocol = "{protocol}" }}] }} }}
+routes {{ path "/*" {{ backend = upstream("ws")  timeouts {{ read = "1s"  tunnel = "30s" }} }} }}"""
+        )
+        with open_tunnel(ophan.http) as sock:
+            assert echo_after(sock, 2.5), "the tunnel was cut after the 1s read timeout"
+    finally:
+        ws.close()
+
+
+def test_websocket_tunnel_closes_after_the_tunnel_timeout(start):
+    """timeouts.tunnel bounds an idle upgraded tunnel."""
+    ws = WebSocketEcho()
+    try:
+        ophan = start(
+            f"""upstreams {{ upstream "ws" {{ static_servers = [{{ endpoint = "{ws.address}", protocol = "websocket" }}] }} }}
+routes {{ path "/*" {{ backend = upstream("ws")  timeouts {{ tunnel = "1s" }} }} }}"""
+        )
+        with open_tunnel(ophan.http) as sock:
+            assert echo_after(sock, 0.2), "the tunnel does not carry data"
+            assert not echo_after(sock, 2.5), "the tunnel outlived timeouts.tunnel"
+    finally:
+        ws.close()
+
+
+def test_websocket_server_keeps_the_read_timeout_for_plain_requests(upstream, start):
+    """A server with protocol "websocket" answers plain requests under timeouts.read."""
+    api = upstream("api")
+    api.slow(4)
+    ophan = start(
+        f"""upstreams {{ upstream "api" {{ static_servers = [{{ endpoint = "{api.address}", protocol = "websocket" }}] }} }}
+routes {{ path "/*" {{ backend = upstream("api")  timeouts {{ read = "1s" }} }} }}"""
+    )
+
+    started = time.monotonic()
+    assert Request.get("/slow").send(ophan.http).status == 504
+    assert time.monotonic() - started < 3
+
+
+def test_websocket_tunnel_outlives_the_listener_idle_timeout(start):
+    """The listener idle timeout bounds requests, not an upgraded tunnel."""
+    ws = WebSocketEcho()
+    try:
+        ophan = start(
+            f"""listeners {{ listener "http" {{ address = "127.0.0.1:${{HTTP}}"  timeouts {{ idle = "1s" }} }} }}
+upstreams {{ upstream "ws" {{ static_servers = [{{ endpoint = "{ws.address}", protocol = "websocket" }}] }} }}
+routes {{ path "/*" {{ backend = upstream("ws") }} }}"""
+        )
+        with open_tunnel(ophan.http) as sock:
+            assert echo_after(sock, 2.5), "the tunnel was cut after the 1s listener idle timeout"
+    finally:
+        ws.close()

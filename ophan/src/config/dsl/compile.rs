@@ -14,7 +14,7 @@ use flatkit::str::ImmerStr;
 use http::HeaderName;
 use http::HeaderValue;
 use ophan_auth::crypto::{Algorithm, HmacAlg};
-use ophan_auth::{AuthConfig as InnerAuthConfig, AuthMode, JwtValidatorConfig, OAuthClientConfig};
+use ophan_auth::{AuthConfig as InnerAuthConfig, AuthMode, DpopPolicy, JwtValidatorConfig, OAuthClientConfig};
 use ophan_net::http::HttpMethodSet;
 use ophan_net::tls::{ALPN, TlsVersion};
 use ophan_sec::l7::CompiledWafRules;
@@ -463,6 +463,9 @@ fn build_auth_map(raw: &RawGateway, errors: &mut Vec<CompileError>) -> HashMap<S
     let mut map = HashMap::new();
     for rp in &raw.policies {
         if let RawPolicy::Auth { name, config } = rp {
+            if config.audience_legacy {
+                errors.push(CompileError::warning(format!("policy auth '{name}': {AUDIENCE_DEPRECATED}")));
+            }
             match build_auth_from_raw(config) {
                 Ok(cfg) => {
                     map.insert(name.to_string(), Arc::new(cfg));
@@ -1045,9 +1048,10 @@ fn check_upstream_protocols(path: &str, protocols: RouteProtocols, upstream: &Up
     }
 
     let servers = &upstream.servers;
-    if protocols.accepts(RequestProtocol::WebSocket) && !servers.iter().any(|s| s.protocol.allow_websocket_upgrade()) {
+    if protocols.accepts(RequestProtocol::WebSocket) && !servers.is_empty() && servers.iter().all(|s| s.protocol.is_grpc()) {
         errors.push(CompileError::warning(format!(
-            "route '{path}': accepts websocket but no server of upstream '{}' uses protocol \"websocket\", upgrades will fail",
+            "route '{path}': accepts websocket but every server of upstream '{}' uses protocol \"grpc\"; \
+             upgrades are sent over HTTP/1.1, which gRPC servers do not speak",
             upstream.name
         )));
     }
@@ -1091,6 +1095,9 @@ fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<Co
 
     if let Some(ref policies) = route.policies {
         if let Some(action) = policies.auth.as_ref().filter(|a| !a.is_off()) {
+            if uses_legacy_audience(action) {
+                errors.push(CompileError::warning(format!("route '{path}': auth: {AUDIENCE_DEPRECATED}")));
+            }
             match resolve_auth(action, scope) {
                 Ok(cfg) => auth = Some(cfg),
                 Err(e) => errors.push(CompileError::new(format!("route '{}': {}", path, e))),
@@ -1135,6 +1142,7 @@ fn compile_route(route: &RawPathRoute, scope: &GatewayScope, errors: &mut Vec<Co
         connect: rt.connect,
         read: rt.read,
         send: rt.send,
+        tunnel: rt.tunnel,
         ..Default::default()
     });
     let streaming = route.streaming.as_ref().map(|rs| RouteStreaming {
@@ -1620,13 +1628,35 @@ fn secret_key_bytes(key: &RawSecretValue) -> Result<Vec<u8>, String> {
     key.bytes(SecretFormat::Base64)
 }
 
+fn audience_list(audiences: &[&str]) -> Vec<ImmerStr> {
+    audiences.iter().copied().map(ImmerStr::from).collect()
+}
+
+const AUDIENCE_DEPRECATED: &str = "'audience' is deprecated, use audiences = [\"…\"]";
+
+/// Whether a route's auth action sets its audiences with the deprecated `audience` field.
+fn uses_legacy_audience(action: &RawRouteAction<RawAuthConfig>) -> bool {
+    match action {
+        RawRouteAction::Extends { overrides, .. } => overrides.audience_legacy,
+        RawRouteAction::Inline(config) => config.audience_legacy,
+        RawRouteAction::Ref(_) | RawRouteAction::Off => false,
+    }
+}
+
+fn dpop_policy(raw: &str) -> Result<DpopPolicy, String> {
+    raw.parse()
+        .map_err(|_| format!("auth: invalid dpop_proof \"{raw}\", expected \"auto\", \"required\" or \"disabled\""))
+}
+
 fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
     let issuer = raw.issuer.ok_or_else(|| "auth: issuer is required".to_string())?;
-    let audience = raw.audience.ok_or_else(|| "auth: audience is required".to_string())?;
+    if raw.audiences.is_empty() {
+        return Err("auth: audiences is required".to_string());
+    }
 
-    let validator = JwtValidatorConfig::new(issuer).with_audiences(vec![ImmerStr::from(audience)]);
+    let validator = JwtValidatorConfig::new(issuer).with_audiences(audience_list(&raw.audiences));
 
-    let dpop_policy = raw.dpop_proof.and_then(|dpop| dpop.parse().ok()).unwrap_or_default();
+    let dpop_policy = raw.dpop_proof.map(dpop_policy).transpose()?.unwrap_or_default();
 
     let (auth_mode, key_cache_ttl) = match raw.mode.as_ref() {
         Some(RawAuthMode::Jwks { uri, algorithms, ttl }) => {
@@ -1838,8 +1868,11 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
     if let Some(issuer) = overrides.issuer {
         cfg.client.validator.set_issuers(vec![ImmerStr::from(issuer)]);
     }
-    if let Some(audience) = overrides.audience {
-        cfg.client.validator.set_audiences(vec![ImmerStr::from(audience)]);
+    if !overrides.audiences.is_empty() {
+        cfg.client.validator.set_audiences(audience_list(&overrides.audiences));
+    }
+    if let Some(dpop) = overrides.dpop_proof {
+        cfg.client.dpop_policy = dpop_policy(dpop)?;
     }
     if let Some(ref mode) = overrides.mode {
         cfg.client.auth_mode = match mode {
@@ -2364,19 +2397,16 @@ fn parse_ip_ranges(name: &str, field: &str, ranges: &[&str], errors: &mut Vec<Co
         .collect()
 }
 
+/// Mode of a unix socket without `permissions`: only the user ophan runs as may connect.
+pub const DEFAULT_UNIX_SOCKET_MODE: u32 = 0o600;
+
+/// The socket file mode is the only access control of a unix listener, so it is always set
+/// explicitly instead of following the umask.
 fn compile_permissions(name: &str, raw: Option<&str>, address: &ListenerAddress, errors: &mut Vec<CompileError>) -> Option<u32> {
-    // A unix socket's file mode is its only access control (compile_listener_access
-    // already rejects `firewall` here): omission must not silently fall back to the
-    // listener's default socket mode, so require it explicitly for unix listeners.
     let raw = match raw {
         Some(raw) => raw,
         None if matches!(address, ListenerAddress::Tcp(_)) => return None,
-        None => {
-            errors.push(CompileError::new(format!(
-                "listener '{name}': unix sockets authorize with `permissions`; set an octal mode like \"0660\""
-            )));
-            return None;
-        },
+        None => return Some(DEFAULT_UNIX_SOCKET_MODE),
     };
 
     if matches!(address, ListenerAddress::Tcp(_)) {
@@ -3051,14 +3081,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_socket_requires_permissions() {
-        // The socket file mode is the sole access control on a unix listener (firewall
-        // is rejected there): an omitted `permissions` must be a compile error instead
-        // of silently falling back to the listener default mode.
-        let (_, errors) = listener_from(
+    fn unix_socket_permissions_default_to_owner_only() {
+        let (listener, errors) = listener_from(
             r#"listener "uds" { address = "unix:/run/ophan.sock" trusted_proxies { real_ip_header = "X-Forwarded-For" } }"#,
         );
-        assert!(fatal(&errors).iter().any(|e| e.contains("unix sockets authorize with `permissions`")));
+        assert!(fatal(&errors).is_empty(), "{errors:?}");
+        assert_eq!(listener.unwrap().permissions, Some(DEFAULT_UNIX_SOCKET_MODE));
+
+        let (listener, _) = listener_from(
+            r#"listener "uds" { address = "unix:/run/ophan.sock" permissions = "0660" trusted_proxies { real_ip_header = "X-Forwarded-For" } }"#,
+        );
+        assert_eq!(listener.unwrap().permissions, Some(0o660));
     }
 
     #[cfg(unix)]
@@ -3108,10 +3141,28 @@ mod tests {
     #[test]
     fn route_websocket_warns_when_the_upstream_cannot_upgrade() {
         let (_, errors) = gateway_from(r#"path "/ws" { protocols = ["websocket"] backend = upstream("api") }"#);
-        assert!(
-            errors.iter().any(|e| e.warning && e.message.contains("upgrades will fail")),
-            "{errors:?}"
-        );
+        assert!(!errors.iter().any(|e| e.message.contains("upgrades will fail")), "{errors:?}");
+
+        let source = r#"name = "gw"
+            listeners { listener "http" { address = "127.0.0.1:8080" } }
+            upstreams {
+                upstream "h2" { static_servers = [{ endpoint = "127.0.0.1:3000", protocol = "http2" }] }
+                upstream "grpc" { static_servers = [{ endpoint = "127.0.0.1:3001", protocol = "grpc" }] }
+            }
+            routes {
+                path "/h2" { protocols = ["http1", "websocket"] backend = upstream("h2") }
+                path "/grpc" { protocols = ["grpc", "websocket"] backend = upstream("grpc") }
+            }"#;
+        let raw = crate::config::dsl::parser::parse_raw_gateway(source).expect("valid syntax");
+        let mut errors = Vec::new();
+        compile_gateway(&raw, &mut errors);
+        let warned = |path: &str| {
+            errors
+                .iter()
+                .any(|e| e.warning && e.message.starts_with(&format!("route '{path}'")) && e.message.contains("websocket"))
+        };
+        assert!(!warned("/h2"), "{errors:?}");
+        assert!(warned("/grpc"), "{errors:?}");
     }
 
     #[test]
@@ -3807,7 +3858,7 @@ mod tests {
     fn raw_auth<'a>() -> RawAuthConfig<'a> {
         RawAuthConfig {
             issuer: Some("https://auth.example.com"),
-            audience: Some("api"),
+            audiences: vec!["api"],
             ..Default::default()
         }
     }
@@ -3820,6 +3871,72 @@ mod tests {
             sources: None,
             inject: None,
         }
+    }
+
+    #[test]
+    fn auth_rejects_an_unknown_dpop_proof() {
+        let raw = RawAuthConfig { dpop_proof: Some("requierd"), ..raw_auth() };
+
+        assert!(build_auth_from_raw(&raw).unwrap_err().contains("invalid dpop_proof \"requierd\""));
+    }
+
+    #[test]
+    fn auth_override_sets_the_dpop_proof() {
+        let mut cfg = build_auth_from_raw(&raw_auth()).unwrap();
+        assert_eq!(cfg.client.dpop_policy, DpopPolicy::Auto);
+
+        merge_auth_override(
+            &mut cfg,
+            &RawAuthConfig { dpop_proof: Some("required"), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(cfg.client.dpop_policy, DpopPolicy::Required);
+
+        let bad = RawAuthConfig { dpop_proof: Some("strictly"), ..Default::default() };
+        assert!(merge_auth_override(&mut cfg, &bad).unwrap_err().contains("invalid dpop_proof"));
+    }
+
+    #[test]
+    fn auth_accepts_several_audiences() {
+        let raw = RawAuthConfig { audiences: vec!["api", "admin"], ..raw_auth() };
+
+        let cfg = build_auth_from_raw(&raw).unwrap();
+        let validator = &cfg.client.validator;
+        assert_eq!(validator.audiences().len(), 2);
+        assert!(validator.is_valid_audience("api"));
+        assert!(validator.is_valid_audience("admin"));
+        assert!(!validator.is_valid_audience("other"));
+    }
+
+    #[test]
+    fn auth_requires_audiences() {
+        let raw = RawAuthConfig { audiences: Vec::new(), ..raw_auth() };
+
+        assert!(build_auth_from_raw(&raw).unwrap_err().contains("audiences is required"));
+    }
+
+    #[test]
+    fn auth_override_replaces_the_audiences() {
+        let mut cfg = build_auth_from_raw(&RawAuthConfig { audiences: vec!["api", "admin"], ..raw_auth() }).unwrap();
+        let overrides = RawAuthConfig { audiences: vec!["billing"], ..Default::default() };
+
+        merge_auth_override(&mut cfg, &overrides).unwrap();
+        assert!(cfg.client.validator.is_valid_audience("billing"));
+        assert!(!cfg.client.validator.is_valid_audience("api"));
+    }
+
+    #[test]
+    fn auth_legacy_audience_warns() {
+        let legacy = r#"path "/a" { backend = upstream("api") policies { auth { issuer = "https://i" audience = "api" } } }"#;
+        let (_, errors) = gateway_from(legacy);
+        assert!(
+            errors.iter().any(|e| e.warning && e.message.contains("'audience' is deprecated")),
+            "{errors:?}"
+        );
+
+        let current = r#"path "/a" { backend = upstream("api") policies { auth { issuer = "https://i" audiences = ["api"] } } }"#;
+        let (_, errors) = gateway_from(current);
+        assert!(!errors.iter().any(|e| e.message.contains("deprecated")), "{errors:?}");
     }
 
     #[test]

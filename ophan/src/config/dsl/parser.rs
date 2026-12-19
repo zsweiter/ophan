@@ -1208,6 +1208,7 @@ fn parse_raw_timeouts(pair: pest::iterators::Pair<Rule>) -> Result<RawRouteTimeo
     let mut connect = None;
     let mut read = None;
     let mut send = None;
+    let mut tunnel = None;
 
     for kv in pair.into_inner() {
         let rule = kv.as_rule();
@@ -1226,12 +1227,16 @@ fn parse_raw_timeouts(pair: pest::iterators::Pair<Rule>) -> Result<RawRouteTimeo
                 let value: u64 = parse_duration_millis(value_str)?;
                 send = Some(Duration::from_millis(value));
             },
+            Rule::timeout_tunnel => {
+                let value: u64 = parse_duration_millis(value_str)?;
+                tunnel = Some(Duration::from_millis(value));
+            },
             Rule::EOI => {},
             _ => {},
         }
     }
 
-    Ok(RawRouteTimeouts { connect, read, send })
+    Ok(RawRouteTimeouts { connect, read, send, tunnel })
 }
 
 fn parse_raw_streaming(pair: pest::iterators::Pair<Rule>) -> RawStreaming {
@@ -1327,7 +1332,8 @@ fn parse_raw_cors_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawCorsC
 fn parse_raw_auth_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawAuthConfig, ConfigError> {
     let mut config = RawAuthConfig {
         issuer: None,
-        audience: None,
+        audiences: Vec::new(),
+        audience_legacy: false,
         client_id: None,
         client_secret: None,
         mode: None,
@@ -1354,6 +1360,10 @@ fn parse_raw_auth_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawAuthC
             Rule::auth_client_secret => {
                 config.client_secret = body.into_inner().next().map(parse_raw_secret).transpose()?;
             },
+            Rule::auth_audiences => {
+                let values = body.clone().into_inner().next().map(extract_raw_array).unwrap_or_default();
+                set_auth_audiences(&mut config, &body, values, false)?;
+            },
             Rule::auth_issuer
             | Rule::auth_audience
             | Rule::auth_client_id
@@ -1365,7 +1375,8 @@ fn parse_raw_auth_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawAuthC
                 };
                 match key {
                     "issuer" => config.issuer = Some(value),
-                    "audience" => config.audience = Some(value),
+                    "audience" => set_auth_audiences(&mut config, &body, vec![value], true)?,
+                    "audiences" => set_auth_audiences(&mut config, &body, split_csv_values(value), false)?,
                     "client_id" => config.client_id = Some(value),
                     "client_secret" => config.client_secret = Some(RawSecretValue::literal(value)),
                     "dpop_proof" => config.dpop_proof = Some(value),
@@ -1381,6 +1392,24 @@ fn parse_raw_auth_config(pairs: pest::iterators::Pairs<Rule>) -> Result<RawAuthC
     }
 
     Ok(config)
+}
+
+fn set_auth_audiences<'a>(
+    config: &mut RawAuthConfig<'a>,
+    body: &pest::iterators::Pair<'a, Rule>,
+    audiences: Vec<&'a str>,
+    legacy: bool,
+) -> Result<(), ConfigError> {
+    if !config.audiences.is_empty() {
+        return Err(body.error("auth: audiences are set more than once, use a single audiences = [\"…\"]"));
+    }
+    if audiences.is_empty() {
+        return Err(body.error("auth: audiences must name at least one audience"));
+    }
+    
+    config.audiences = audiences;
+    config.audience_legacy = legacy;
+    Ok(())
 }
 
 const MODE_IS_A_BLOCK: &str = "auth: 'mode' is a block, e.g. mode \"jwks\" { algorithms = [\"RS256\"] } or mode \"static\" { key = env(\"JWT_SECRET_KEY\") alg = \"HS256\" }";
@@ -2186,6 +2215,7 @@ routes {
             connect = "5s"
             read = "30s"
             send = "30s"
+            tunnel = "1h"
         }
 
         streaming {
@@ -2222,6 +2252,7 @@ routes {
                 assert!(to.connect.is_some());
                 assert!(to.read.is_some());
                 assert!(to.send.is_some());
+                assert_eq!(to.tunnel, Some(Duration::from_secs(3600)));
 
                 let st = p.streaming.as_ref().unwrap();
                 assert_eq!(st.buffering, Some(false));
@@ -2286,9 +2317,49 @@ policy auth "default" {
             RawPolicy::Auth { name, config } => {
                 assert_eq!(*name, "default");
                 assert_eq!(config.issuer, Some("https://auth.example.com"));
-                assert_eq!(config.audience, Some("api"));
+                assert_eq!(config.audiences, vec!["api"]);
             },
             _ => panic!("expected Auth policy"),
+        }
+    }
+
+    #[test]
+    fn test_parse_auth_audiences() {
+        let input = r#"
+policy auth "default" {
+    issuer = "https://auth.example.com"
+    audiences = ["api", "https://admin.example.com"]
+}
+"#;
+        let gw = parse_raw_gateway(input).unwrap();
+        let RawPolicy::Auth { config, .. } = &gw.policies[0] else {
+            panic!("expected Auth policy")
+        };
+        assert_eq!(config.audiences, vec!["api", "https://admin.example.com"]);
+        assert!(!config.audience_legacy);
+    }
+
+    #[test]
+    fn test_parse_auth_legacy_audience() {
+        let input = "policy auth \"a\" { issuer = \"https://i\" audience = \"api\" }";
+        let gw = parse_raw_gateway(input).unwrap();
+        let RawPolicy::Auth { config, .. } = &gw.policies[0] else {
+            panic!("expected Auth policy")
+        };
+        assert_eq!(config.audiences, vec!["api"]);
+        assert!(config.audience_legacy);
+    }
+
+    #[test]
+    fn test_parse_auth_audiences_rejects_empty_and_duplicates() {
+        for body in [
+            "audiences = []",
+            "audience = \"a\" audiences = [\"b\"]",
+            "audiences = [\"a\"] audience = \"b\"",
+            "audiences = [\"a\"] audiences = [\"b\"]",
+        ] {
+            let input = format!("policy auth \"a\" {{ issuer = \"https://i\" {body} }}");
+            assert!(parse_raw_gateway(&input).is_err(), "{body}");
         }
     }
 
@@ -2325,7 +2396,7 @@ policy auth "default" {
             RawPolicy::Auth { name, config } => {
                 assert_eq!(*name, "default");
                 assert_eq!(config.issuer, Some("https://auth.example.com"));
-                assert_eq!(config.audience, Some("api"));
+                assert_eq!(config.audiences, vec!["api"]);
                 assert_eq!(config.client_id, Some("edge"));
                 assert_eq!(config.dpop_proof, Some("required"));
                 assert_eq!(config.exclude_paths, vec!["src/*"]);
@@ -3268,7 +3339,7 @@ policy auth "default" {
             RawPolicy::Auth { name, config } => {
                 assert_eq!(*name, "default");
                 assert_eq!(config.issuer, Some("https://auth.example.com"));
-                assert_eq!(config.audience, Some("api"));
+                assert_eq!(config.audiences, vec!["api"]);
                 assert_eq!(config.client_id, Some("edge"));
                 assert_eq!(config.dpop_proof, Some("required"));
                 assert_eq!(config.exclude_paths, vec!["src/*"]);

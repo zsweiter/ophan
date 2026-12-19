@@ -89,7 +89,7 @@ Policies are reusable security and behavior definitions. They are declared globa
 ```hcl
 policy auth "default" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 }
 
 policy limiter "api-limits" {

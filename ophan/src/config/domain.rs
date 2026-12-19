@@ -931,6 +931,8 @@ pub struct RouteTimeouts {
     pub send: Option<Duration>,
     pub idle: Option<Duration>,
     pub total_connect: Option<Duration>,
+    /// Read and write timeout of a WebSocket tunnel once upgraded, on both sides.
+    pub tunnel: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy)]

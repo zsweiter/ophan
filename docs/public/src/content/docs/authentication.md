@@ -13,12 +13,12 @@ Ophan validates access tokens at the edge: JWTs signed by an OpenID Connect prov
 
 Most gateways only validate access tokens. For that, the gateway needs no client credentials; it never talks to the provider as a client.
 
-| Use case                                 | Required                                           | Optional                               |
-| ---------------------------------------- | -------------------------------------------------- | -------------------------------------- |
-| Validate tokens from an OIDC provider    | `issuer`, `audience`                               | `mode "oidc" { }`, `sources`           |
-| Validate tokens from a JWKS endpoint     | `issuer`, `audience`, `mode "jwks" { algorithms }` | `sources`                              |
-| Validate tokens signed with a shared key | `issuer`, `audience`, `mode "static" { key alg }`  | `sources`                              |
-| Also renew sessions with a refresh token | the above, `client_id`, `refresh { }`              | `client_secret` (confidential clients) |
+| Use case                                 | Required                                            | Optional                               |
+| ---------------------------------------- | --------------------------------------------------- | -------------------------------------- |
+| Validate tokens from an OIDC provider    | `issuer`, `audiences`                               | `mode "oidc" { }`, `sources`           |
+| Validate tokens from a JWKS endpoint     | `issuer`, `audiences`, `mode "jwks" { algorithms }` | `sources`                              |
+| Validate tokens signed with a shared key | `issuer`, `audiences`, `mode "static" { key alg }`  | `sources`                              |
+| Also renew sessions with a refresh token | the above, `client_id`, `refresh { }`               | `client_secret` (confidential clients) |
 
 `client_id` and `client_secret` are only used for the refresh flow: Ophan presents them to the token endpoint, and the `id_token` it gets back must carry `client_id` as its audience. Without `client_secret`, Ophan acts as a public client.
 
@@ -27,7 +27,7 @@ Most gateways only validate access tokens. For that, the gateway needs no client
 ```hcl
 policy auth "default" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 }
 ```
 
@@ -38,7 +38,7 @@ Keys come from `https://auth.example.com/.well-known/openid-configuration`; the 
 ```hcl
 policy auth "default" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 
     mode "jwks" {
         algorithms = ["RS256", "ES256"]
@@ -77,6 +77,12 @@ policy auth "default" {
 | `oidc`   | From the provider's discovery document   | —            | `discovery_url`, `ttl` | `discovery_url = "<issuer>/.well-known/openid-configuration"` |
 | `jwks`   | From a JWKS endpoint                     | `algorithms` | `uri`, `ttl`           | `uri = "<issuer>/.well-known/jwks.json"`                      |
 | `static` | A shared HMAC secret; nothing is fetched | `key`, `alg` | —                      | —                                                             |
+
+The accepted algorithms are always an explicit list. In `jwks` mode it is `algorithms`, since a
+JWKS document does not say which algorithms the issuer signs with. In `oidc` mode it comes from
+the discovery document: the asymmetric algorithms of `id_token_signing_alg_values_supported`
+(HMAC and `none` are ignored), or `RS256` alone when it lists none, as OpenID Connect requires
+every provider to support it. In every mode a token must also use an algorithm its key allows.
 
 `algorithms` lists the only algorithms a token may be signed with, such as `["RS256", "ES256"]`; an unknown name is an error. A field that does not belong to the mode, a missing required field, an unknown mode, `mode = "..."` written as an assignment, or a second `mode` block is a configuration error. So is any key an auth policy does not take.
 
@@ -172,7 +178,7 @@ A variable filled from a Secret with `valueFrom.secretKeyRef` works the same way
 
 - The signature must verify with a key of the configured mode, and the algorithm must be one the key allows; `alg: none` and HMAC tokens signed with a public key are rejected.
 - `exp` is required. `iat` is optional; when present, it cannot be more than 5 minutes in the future.
-- `iss` must match `issuer` and `aud` must match `audience` when they are configured.
+- `iss` must match `issuer`, and `aud` must contain at least one of `audiences`.
 - `exp` and `nbf` allow 60 seconds of clock skew.
 
 A missing or invalid token answers `401` with a `WWW-Authenticate` challenge.
@@ -207,7 +213,7 @@ For a Bearer session, when a request arrives:
 ```hcl
 policy auth "session" {
     issuer        = "https://auth.example.com"
-    audience      = "api"
+    audiences     = ["api"]
     client_id     = "edge"
     client_secret = env("OPHAN_CLIENT_SECRET")   # omit for a public client
 
@@ -258,7 +264,7 @@ The browser never handles tokens: both live in `HttpOnly` cookies that JavaScrip
 ```hcl
 policy auth "web" {
     issuer        = "https://auth.example.com"
-    audience      = "api"
+    audiences     = ["api"]
     client_id     = "web-gateway"
     client_secret = env("OPHAN_CLIENT_SECRET")
 
@@ -302,7 +308,7 @@ Native apps keep tokens in secure storage (Keychain on iOS, Keystore on Android)
 ```hcl
 policy auth "mobile" {
     issuer    = "https://auth.example.com"
-    audience  = "api"
+    audiences = ["api"]
     client_id = "mobile-app"            # public client: no client_secret
 
     sources { header { name = "Authorization" prefix = "Bearer " } }

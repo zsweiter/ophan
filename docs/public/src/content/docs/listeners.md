@@ -119,7 +119,9 @@ listener "public-https" {
 
 `timeouts.header` stops clients that open connections and send their headers slowly, byte by
 byte, to keep them busy (slowloris): the idle timeout alone does not, since every byte resets it.
-It applies to HTTP/1; HTTP/2 connections are governed by their own idle timeout.
+It applies to HTTP/1; HTTP/2 connections are governed by their own idle timeout. Once a
+WebSocket upgrade is accepted, the route's `timeouts.tunnel` replaces `timeouts.idle` on that
+connection (see [WebSocket](/routing#websocket)).
 
 A request is answered with `400` before routing when:
 

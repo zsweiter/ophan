@@ -226,7 +226,7 @@ routes {{
     path "/admin/*" {{ backend = upstream("api")  policies {{ auth = "oidc" }} }}
     path "/*" {{ backend = upstream("api") }}
 }}
-policy auth "oidc" {{ issuer = "{oidc.issuer}"  audience = "api" }}"""
+policy auth "oidc" {{ issuer = "{oidc.issuer}"  audiences = ["api"] }}"""
     )
     assert Request.get("/admin/secret").send(ophan.http).status == 401
     raw(ophan.http, b"GET admin/secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -425,7 +425,7 @@ def test_jwt_header_tricks(upstream, start):
         ophan = start(
             f"""upstreams {{ upstream "api" {{ static_servers = ["{api.address}"] }} }}
 routes {{ path "/*" {{ backend = upstream("api")  policies {{ auth = "oidc" }} }} }}
-policy auth "oidc" {{ issuer = "{oidc.issuer}"  audience = "api" }}"""
+policy auth "oidc" {{ issuer = "{oidc.issuer}"  audiences = ["api"] }}"""
         )
         claims = oidc.claims()
         rogue_public = serialization.load_pem_private_key(ROGUE_KEY, None).public_key()

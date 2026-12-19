@@ -5,11 +5,12 @@ use ophan_net::http::header;
 use ophan_net::proxy::Session;
 use ophan_sec::ClientAddress;
 use pingora::prelude::*;
+use pingora::upstreams::peer::ALPN;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::balancer::BalancerError;
-use crate::config::{BackendTarget, GatewayConfig, TracePropagation};
+use crate::config::{BackendTarget, GatewayConfig, RequestProtocol, TracePropagation};
 use crate::gateway::ctx::OphanCtx;
 use crate::gateway::error::{self, GatewayError};
 use crate::gateway::forwarding::Forwarding;
@@ -40,6 +41,9 @@ impl RequestFlow {
 
 /// Downstream keep-alive when the listener does not configure one.
 const DEFAULT_KEEPALIVE_SECS: u64 = 60;
+
+/// Read and write timeout of an upgraded WebSocket tunnel when the route sets no `timeouts.tunnel`.
+const DEFAULT_TUNNEL_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct OphanGateway {
     pub app_context: Arc<ArcSwap<AppContext>>,
@@ -369,10 +373,28 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
 
         let backend = &**ctx.selected_backend.insert(backend);
         let mut peer = backend.peer().await?;
-        let websocket = backend.protocol.allow_websocket_upgrade();
 
-        if !websocket
-            && let Some(ref streaming) = route.streaming
+        if let Some(ref timeouts) = route.timeouts
+            && let Some(timeout) = timeouts.connect
+        {
+            peer.options.connection_timeout = Some(timeout);
+            peer.options.total_connection_timeout = peer.options.total_connection_timeout.map(|total| total.max(timeout));
+        }
+
+        ctx.tunnel_timeout = None;
+        let websocket =
+            session.as_downstream().is_upgrade_req() && RequestProtocol::of(session.req_header()) == RequestProtocol::WebSocket;
+
+        if websocket {
+            let tunnel = route.timeouts.as_ref().and_then(|t| t.tunnel).unwrap_or(DEFAULT_TUNNEL_TIMEOUT);
+            peer.options.alpn = ALPN::H1;
+            peer.options.read_timeout = Some(tunnel);
+            peer.options.write_timeout = Some(tunnel);
+            ctx.tunnel_timeout = Some(tunnel);
+            return Ok(Box::new(peer));
+        }
+
+        if let Some(ref streaming) = route.streaming
             && !streaming.buffering
         {
             peer.options.read_timeout = Some(Duration::from_secs(300));
@@ -380,19 +402,11 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
         }
 
         if let Some(ref timeouts) = route.timeouts {
-            if let Some(timeout) = timeouts.connect {
-                peer.options.connection_timeout = Some(timeout);
-                peer.options.total_connection_timeout = peer.options.total_connection_timeout.map(|total| total.max(timeout));
+            if let Some(timeout) = timeouts.read {
+                peer.options.read_timeout = Some(timeout);
             }
-
-            // WebSocket connections keep their long-lived read and write timeouts.
-            if !websocket {
-                if let Some(timeout) = timeouts.read {
-                    peer.options.read_timeout = Some(timeout);
-                }
-                if let Some(timeout) = timeouts.send {
-                    peer.options.write_timeout = Some(timeout);
-                }
+            if let Some(timeout) = timeouts.send {
+                peer.options.write_timeout = Some(timeout);
             }
         }
 
@@ -506,10 +520,18 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
     /// - `ctx.matched_route` **must** be `Some`.
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if upstream_response.status == StatusCode::SWITCHING_PROTOCOLS
+            && let Some(tunnel) = ctx.tunnel_timeout
+        {
+            let downstream = session.as_downstream_mut();
+            downstream.set_read_timeout(Some(tunnel));
+            downstream.set_write_timeout(Some(tunnel));
+        }
+
         let route = ctx.route()?;
 
         self.pipeline.prepare_response(upstream_response, Some(route), &ctx.policies, ctx.vary);

@@ -7,7 +7,7 @@ Ophan authentication policies validate incoming access tokens and can optionally
 ```hcl
 policy auth "default" {
     issuer = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 }
 ```
 
@@ -28,7 +28,7 @@ The minimal configuration is intended for standard OIDC deployments where the id
 ```hcl
 policy auth "default" {
     issuer = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 
     # Only for the refresh flow; validating tokens needs neither.
     # Omit client_secret for a public client.

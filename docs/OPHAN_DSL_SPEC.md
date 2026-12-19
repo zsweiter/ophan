@@ -636,8 +636,8 @@ Defines a route-local policy.
 
 ```hcl
 auth {
-    issuer   = "https://auth.example.com"
-    audience = "api"
+    issuer    = "https://auth.example.com"
+    audiences = ["api"]
 }
 ```
 
@@ -658,7 +658,7 @@ JWT and identity validation.
 | Property        | Type                    | Required |
 | --------------- | ----------------------- | -------- |
 | `issuer`        | `String`                | Yes      |
-| `audience`      | `String`                | Yes      |
+| `audiences`     | `Array<String>`         | Yes      |
 | `mode`          | `Block`                 | No (`oidc`) |
 | `client_id`     | `String`                | With `refresh` |
 | `client_secret` | `Secret` (see 2.6)      | No       |
@@ -666,6 +666,9 @@ JWT and identity validation.
 | `sources`       | `Block`                 | No       |
 | `refresh`       | `Block`                 | No       |
 | `exclude_paths` | `Array<String>`         | No       |
+
+A token is accepted when its `aud` contains at least one of `audiences`. The single-valued
+`audience = "api"` is deprecated: it is still read, as `audiences = ["api"]`, with a warning.
 
 ---
 

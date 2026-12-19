@@ -156,8 +156,9 @@ impl AuthService {
     ///
     /// - static: exactly the configured algorithm;
     /// - JWKS: the configured algorithms, restricted to those of the JWK;
-    /// - OIDC: asymmetric algorithms of the JWK only. The discovery
-    ///   document's `issuer` must be one of the configured issuers.
+    /// - OIDC: the asymmetric algorithms the discovery document lists (see
+    ///   [`OidcConfiguration::signing_algorithms`]), restricted to those of the JWK. The
+    ///   discovery document's `issuer` must be one of the configured issuers.
     async fn resolve_key(
         &self,
         config: &AuthConfig,
@@ -205,6 +206,10 @@ impl AuthService {
                         "issuer '{}' does not match the configured issuer",
                         discovery.issuer
                     )));
+                }
+
+                if !discovery.signing_algorithms().iter().any(|algorithm| **algorithm == alg) {
+                    return Err(Error::UnsupportedAlgorithm(alg));
                 }
 
                 let key = self.oauth_client.get_verification_key(&discovery.jwks_uri, kid, config.key_cache_ttl).await?;

@@ -200,9 +200,36 @@ path "/grpc.health.v1.Health/*" {
 
 A request with another protocol gets `415` on a route that only accepts `grpc`, and `426` on
 any other route. The protocol used towards the backend is set on the upstream servers
-(`{ address = "…", protocol = "websocket" }`); the configuration warns when a route accepts
-`websocket` or `grpc` and no server of its upstream speaks it. The listener must accept the
-protocol too (`http2` for gRPC).
+(`{ address = "…", protocol = "http2" }`); the configuration warns when a route accepts
+`websocket` and every server of its upstream uses `grpc`, or accepts `grpc` and none speaks
+HTTP/2. The listener must accept the protocol too (`http2` for gRPC).
+
+### WebSocket
+
+A route that accepts `websocket` forwards the upgrade to any server of its upstream, always on
+an HTTP/1.1 connection: HTTP/2 has no `Upgrade` (WebSocket over HTTP/2 is the extended `CONNECT`
+of RFC 8441, which Ophan does not speak), so the server protocol only applies to the other
+requests. A server must therefore also accept HTTP/1.1, which a `grpc` server does not.
+`websocket` on a server only stops it from negotiating HTTP/2 over TLS for its other requests.
+
+Once the upgrade is accepted, both sides of the tunnel wait up to `timeouts.tunnel` (default
+`24h`) for data, instead of the route's `read`/`send` and the listener's `idle`. Plain requests
+on the same route and server keep `read` and `send`.
+
+```hcl
+path "/*" {
+    backend = upstream("vite")
+
+    timeouts {
+        read   = "30s"
+        tunnel = "1h"
+    }
+}
+```
+
+When a tunnel times out it is closed without a WebSocket close frame. Clients such as the Vite
+HMR client treat that as a lost server and reload the page, so `tunnel` must be longer than the
+longest silence of the application: Vite's client only pings every `server.hmr.timeout` (30s).
 
 ## Backend Targets
 
@@ -233,6 +260,7 @@ path "/api/*" {
         connect = "600s"
         read    = "3600s"
         send    = "3600s"
+        tunnel  = "24h"
     }
 
     streaming {

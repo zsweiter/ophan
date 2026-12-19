@@ -58,6 +58,7 @@ routes {
             connect = "600s"
             read    = "3600s"
             send    = "3600s"
+            tunnel  = "24h"     # idle limit of an upgraded WebSocket
         }
 
         streaming {

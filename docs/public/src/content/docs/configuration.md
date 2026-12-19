@@ -227,7 +227,7 @@ listeners {
 | `tls`             | `Block`         | No       | TLS/mTLS (required on `:443`)                         |
 | `firewall`        | `Block`         | No       | Connection access control (`allow`, `deny`, `iface`)  |
 | `trusted_proxies` | `Block`         | No       | Original client address behind edge proxies           |
-| `permissions`     | `String`        | No       | Octal file mode of a UNIX socket (e.g. `"0660"`)      |
+| `permissions`     | `String`        | No       | Octal file mode of a UNIX socket (default `"0600"`)   |
 | `limits`          | `Block`         | No       | `request_size`, `header_size` (`connections` planned) |
 | `timeouts`        | `Block`         | No       | `idle`, `keepalive`, `header`                         |
 
@@ -346,7 +346,7 @@ routes {
 | `methods`          | `Array<String>` | No       | Allowed HTTP methods                    |
 | `backend`          | `BackendTarget` | Yes      | `upstream("name")` or `static("/path")` |
 | `static_config`    | `Block`         | No       | Static serving options                  |
-| `timeouts`         | `Block`         | No       | Connect/read/send                       |
+| `timeouts`         | `Block`         | No       | Connect/read/send/tunnel                |
 | `streaming`        | `Block`         | No       | Buffering / chunked                     |
 | `policies`         | `Block`         | No       | Policy references                       |
 | `rewrite`          | `Block`         | No       | URL rewriting                           |
@@ -370,7 +370,7 @@ Policies are declared globally and referenced by name from routes. They may be u
 ```hcl
 policy auth "default" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 }
 
 # Direct assignment
@@ -400,7 +400,7 @@ policies {
 ```hcl
 policy auth "default" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 
     mode "jwks" {
         algorithms = ["RS256", "ES256"]   # required
@@ -419,7 +419,7 @@ policy auth "default" {
 }
 ```
 
-Validating tokens needs only `issuer` and `audience`: without a `mode` block, keys come from OIDC discovery. `client_id` and `client_secret` are for the `refresh` flow. See [Authentication](/authentication#verification-modes) for what each mode requires, the `oidc` and `static` (HMAC) modes, `refresh`, and secrets read with `env("NAME")` or `file("path")` (see [Secret values](/authentication#secret-values)).
+Validating tokens needs only `issuer` and `audiences`: without a `mode` block, keys come from OIDC discovery. `client_id` and `client_secret` are for the `refresh` flow. See [Authentication](/authentication#verification-modes) for what each mode requires, the `oidc` and `static` (HMAC) modes, `refresh`, and secrets read with `env("NAME")` or `file("path")` (see [Secret values](/authentication#secret-values)).
 
 ### policy waf
 
@@ -546,7 +546,7 @@ routes {
 
 policy auth "default" {
     issuer   = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 }
 
 policy waf "waf-default" {

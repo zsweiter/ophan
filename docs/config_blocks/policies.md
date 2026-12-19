@@ -5,7 +5,7 @@
 ```hcl
 policy auth "default" {
     issuer = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 }
 ```
 
@@ -23,7 +23,7 @@ gateway defaults:
 ```hcl
 policy auth "default" {
     issuer = "https://auth.example.com"
-    audience = "api"
+    audiences = ["api"]
 
     # only for the refresh flow; validating tokens needs neither
     client_id = "edge"

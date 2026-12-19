@@ -303,9 +303,9 @@ listeners {
 ```
 
 A Unix socket has no peer address, so `real_ip_header` is required and always read: a
-request without it gets `400`. `permissions` is the mode of the socket file and is
-required for unix listeners (omitting it is a config error); `0660` lets the
-owner and its group connect. `firewall` does not apply to sockets.
+request without it gets `400`. `permissions` is the mode of the socket file. Without it the socket is
+`0600`: only the user ophan runs as can connect. `0660` also lets its group
+connect, for a proxy like `cloudflared` that runs as another user of that group. `firewall` does not apply to sockets.
 
 `/etc/cloudflared/config.yml`:
 

@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use http::StatusCode;
 use ophan_net::http::vary::VarySet;
@@ -58,6 +58,9 @@ pub struct OphanCtx {
     pub connect_failed: bool,
     /// Rejection decided by `early_request_filter`, answered by `request_filter`.
     pub rejection: Option<Rejection>,
+    /// Read and write timeout of the client side once a WebSocket upgrade is accepted; set
+    /// only for upgrade requests.
+    pub tunnel_timeout: Option<Duration>,
 }
 
 /// A request refused before routing: the status sent and the reason written to the access log.
@@ -124,6 +127,7 @@ impl OphanCtx {
             upstream_status: None,
             params: ParamSpans::default(),
             rejection: None,
+            tunnel_timeout: None,
         }
     }
 

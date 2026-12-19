@@ -30,7 +30,7 @@ routes {{
 }}
 policy auth "oidc" {{
     issuer   = "{oidc.issuer}"
-    audience = "api"
+    audiences = ["api"]
     exclude_paths = ["/private/health"]
     {policy_extra}
 }}"""
@@ -180,7 +180,7 @@ def test_static_key_from_a_secret_file(upstream, spawn, tmp_path):
 routes {{ path "/*" {{ backend = upstream("api")  policies {{ auth = "hmac" }} }} }}
 policy auth "hmac" {{
     issuer   = "https://issuer.test"
-    audience = "api"
+    audiences = ["api"]
     mode "static" {{ key = env("BB_JWT_KEY") alg = "HS256" }}
 }}"""
     )
@@ -211,7 +211,7 @@ def test_static_key_from_file(upstream, spawn, tmp_path, written, source):
 routes {{ path "/*" {{ backend = upstream("api")  policies {{ auth = "hmac" }} }} }}
 policy auth "hmac" {{
     issuer   = "https://issuer.test"
-    audience = "api"
+    audiences = ["api"]
     mode "static" {{ key = {key_source} alg = "HS256" }}
 }}"""
     )
@@ -230,7 +230,7 @@ def test_static_text_key_from_env(upstream, spawn):
 routes {{ path "/*" {{ backend = upstream("api")  policies {{ auth = "hmac" }} }} }}
 policy auth "hmac" {{
     issuer   = "https://issuer.test"
-    audience = "api"
+    audiences = ["api"]
     mode "static" {{ key = env("BB_JWT_TEXT_KEY", utf8) alg = "HS256" }}
 }}"""
     )
@@ -249,7 +249,7 @@ def test_secret_set_twice_is_rejected(upstream, spawn, tmp_path):
         """routes { path "/*" { backend = static("${DIR}")  policies { auth = "hmac" } } }
 policy auth "hmac" {
     issuer   = "https://issuer.test"
-    audience = "api"
+    audiences = ["api"]
     mode "static" { key = env("BB_JWT_KEY") alg = "HS256" }
 }"""
     )

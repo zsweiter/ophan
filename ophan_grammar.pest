@@ -234,10 +234,11 @@ route_hosts = { "hosts" ~ "=" ~ array }
 route_methods = { "methods" ~ "=" ~ array }
 route_protocols = { "protocols" ~ "=" ~ array }
 
-timeouts_block = { "timeouts" ~ "{" ~ (timeout_connect | timeout_read | timeout_send)* ~ "}" }
+timeouts_block = { "timeouts" ~ "{" ~ (timeout_connect | timeout_read | timeout_send | timeout_tunnel)* ~ "}" }
 timeout_connect = { "connect" ~ "=" ~ value }
 timeout_read = { "read" ~ "=" ~ value }
 timeout_send = { "send" ~ "=" ~ value }
+timeout_tunnel = { "tunnel" ~ "=" ~ value }
 
 streaming_block = { "streaming" ~ "{" ~ (streaming_buffering | streaming_chunked)* ~ "}" }
 streaming_buffering = { "buffering" ~ "=" ~ boolean }
@@ -292,10 +293,11 @@ policy_type = @{ "auth" | "waf" | "cors" | "limiter" | "helmet" }
 policy_body = _{ sources_block | refresh_block | rules_block | auth_field | waf_field | cors_field | limiter_field | helmet_field }
 
 // Auth fields
-auth_field = _{ auth_issuer | auth_client_id | auth_client_secret | auth_audience | auth_dpop_proof | auth_exclude_paths | auth_mode }
+auth_field = _{ auth_issuer | auth_client_id | auth_client_secret | auth_audiences | auth_audience | auth_dpop_proof | auth_exclude_paths | auth_mode }
 auth_issuer = { "issuer" ~ "=" ~ string }
 auth_client_id = { "client_id" ~ "=" ~ string }
 auth_client_secret = { "client_secret" ~ "=" ~ secret }
+auth_audiences = { "audiences" ~ "=" ~ array }
 auth_audience = { "audience" ~ "=" ~ string }
 auth_dpop_proof = { "dpop_proof" ~ "=" ~ string }
 auth_exclude_paths = { "exclude_paths" ~ "=" ~ array }

@@ -4,6 +4,47 @@ All notable changes to Ophan are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-19
+
+### Added
+
+- `policy auth`: `audiences = ["…", "…"]` accepts tokens whose `aud` contains any of the
+  listed audiences.
+- Route `timeouts { tunnel = "…" }`: read and write timeout of an upgraded WebSocket tunnel,
+  on both sides (default `24h`).
+
+### Changed
+
+- WebSocket handling is chosen per request instead of per server. A route that accepts
+  `websocket` forwards the upgrade to any server, always over HTTP/1.1 and with the tunnel
+  timeout; plain requests to a `websocket` server now keep the route's `read`/`send` timeouts
+  instead of 24 hours.
+- Once an upgrade is accepted, the listener's `timeouts.idle` no longer cuts the tunnel.
+- The route warning for `websocket` now fires only when every server of the upstream uses
+  `grpc`, since gRPC servers do not accept the HTTP/1.1 connection the upgrade needs.
+- Unix listeners: `permissions` is optional again. Without it the socket is `0600` (only the
+  user ophan runs as), set by ophan rather than left to the umask.
+- `mode "oidc"`: a token's algorithm must be one of the asymmetric algorithms the discovery
+  document lists in `id_token_signing_alg_values_supported` (`RS256` when it lists none),
+  besides one its key allows.
+
+### Deprecated
+
+- `policy auth`: `audience = "…"`. It is still read, as a one-element `audiences`, with a
+  configuration warning.
+
+### Fixed
+
+- `dpop_proof` with an unknown value (for example `"requierd"`) was ignored and fell back to
+  `auto`, accepting Bearer tokens; it is now a configuration error.
+- `dpop_proof` in a route's `auth extends "…" { }` was ignored; it now overrides the policy.
+- OIDC discovery failed as a whole when `id_token_signing_alg_values_supported` or
+  `dpop_signing_alg_values_supported` listed an algorithm ophan does not verify: HMAC
+  (`HS256`, …) and `ES512`, which Keycloak lists, or `none`, which the specification allows
+  for ID tokens sent straight from the token endpoint. Those values are now skipped.
+- An idle WebSocket to an `http1` server was cut after the 30s upstream read timeout without a
+  close frame, which made the Vite HMR client reload the page and lose its state.
+
 ## [0.2.2] - 2026-12-06
 
 Security release from the full security audit of the 0.2.1 source tree
@@ -164,5 +205,7 @@ confirmed finding). 11 vulnerabilities confirmed and fixed.
 
 See [Migrating to 0.2](docs/public/src/content/docs/migration-0.2.md).
 
+[0.2.3]: https://github.com/zsweiter/ophan/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/zsweiter/ophan/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/zsweiter/ophan/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/zsweiter/ophan/releases/tag/v0.2.0
