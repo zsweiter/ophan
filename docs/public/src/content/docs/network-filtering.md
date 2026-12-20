@@ -142,11 +142,11 @@ listener "public" {
 XDP is an accelerator, never the only check. When it cannot be attached, Ophan logs a warning
 and the listener keeps the software firewall:
 
-| Situation                                         | When                         | Warning                                                                      |
-| ------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------- |
-| Not Linux (macOS, Windows)                        | Config load and `ophan -t`   | `firewall.iface needs Linux (XDP), the firewall runs in software`            |
-| Binary built without XDP                          | Config load and `ophan -t`   | ``firewall.iface needs a build with XDP support (feature `xdp`)``            |
-| Missing privileges, unknown interface, old kernel | Startup and reload           | `XDP firewall not attached to <iface>: <cause>; the listener firewall keeps running in software` |
+| Situation                                         | When                       | Warning                                                                                          |
+| ------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------ |
+| Not Linux (macOS, Windows)                        | Config load and `ophan -t` | `firewall.iface needs Linux (XDP), the firewall runs in software`                                |
+| Binary built without XDP                          | Config load and `ophan -t` | ``firewall.iface needs a build with XDP support (feature `xdp`)``                                |
+| Missing privileges, unknown interface, old kernel | Startup and reload         | `XDP firewall not attached to <iface>: <cause>; the listener firewall keeps running in software` |
 
 The program is attached in the network driver (`native`) when the driver supports XDP, and
 in the kernel network stack (`generic`) otherwise.
@@ -222,6 +222,20 @@ request that fails the check is handled as one from an untrusted peer: with `rej
 `403`, with `degrade` its socket address is the client and the forwarding headers are ignored.
 On a Unix socket listener it gets `403`. The header is forwarded to the upstream unchanged.
 
+### Scheme behind a TLS-terminating edge
+
+When a load balancer or CDN terminates TLS and reaches ophan over plain HTTP, ophan sees
+`http` unless the edge is a trusted proxy: `X-Forwarded-Proto` is read only from peers in
+`allowed_ips`. Everything that depends on the scheme the client used then sees `http`:
+
+- WebSocket handshakes from the same site get `403`: the browser sends
+  `Origin: https://app.example.com`, and ophan compares it with `http://app.example.com`
+  (see [Routing](/routing#websocket));
+- DPoP proofs fail, because their `htu` names `https://` (see [DPoP](/dpop));
+- the upstream receives `X-Forwarded-Proto: http`.
+
+Declare the edge in `trusted_proxies` instead of relaxing these checks.
+
 ### Unix socket listeners
 
 A Unix socket has no peer address. Access is restricted with the socket file mode, and the
@@ -270,12 +284,12 @@ hot reloads.
 
 ### Headers sent to the upstream
 
-| Header              | Value                                                                                  |
-| ------------------- | -------------------------------------------------------------------------------------- |
-| `X-Forwarded-For`   | The peer address, appended to the received value only when the peer is a trusted proxy |
-| `X-Real-IP`         | The resolved client address                                                            |
-| `X-Forwarded-Proto` | `https` or `http` (kept from a trusted proxy)                                          |
-| `X-Forwarded-Host`  | The original `Host` (kept from a trusted proxy)                                        |
+| Header              | Value                                                                                                            |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `X-Forwarded-For`   | The peer address, appended to the received value only when the peer is a trusted proxy                           |
+| `X-Real-IP`         | The resolved client address                                                                                      |
+| `X-Forwarded-Proto` | `https` or `http` (kept from a trusted proxy)                                                                    |
+| `X-Forwarded-Host`  | The original `Host` (kept from a trusted proxy)                                                                  |
 | `X-Request-Id`      | The request id: kept from a trusted proxy, generated otherwise (see [Observability](/observability#request-ids)) |
 
 ### Deprecated `network_policy`
