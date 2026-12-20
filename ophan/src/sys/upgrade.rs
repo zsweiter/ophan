@@ -5,9 +5,9 @@
 //! them over when it receives `SIGQUIT` (pingora `GracefulUpgrade`) and then drains.
 //!
 //! `SIGHUP` starts an upgrade when the binary on disk was replaced (by the package manager or
-//! `ophan --upgrade`), when the listeners changed or when their TLS files changed; `SIGUSR2`
-//! always starts one. The new binary must first accept the current configuration, otherwise
-//! the running process keeps serving.
+//! `ophan --update`, `--upgrade` or `--rollback`), when the listeners changed or when their
+//! TLS files changed; `SIGUSR2` always starts one. The new binary must first accept the
+//! current configuration, otherwise the running process keeps serving.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

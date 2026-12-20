@@ -73,7 +73,7 @@ connect through `/run/ophan/ophan_gateway.sock`.
 The image is built with `--no-default-features`, that is **without the `upgrade` feature**:
 
 - No PID file, no upgrade socket and no in-place binary upgrade: a new version is a new
-  container. `-s/--signal`, `--upgrade` and `--doctor` are not available.
+  container. `-s/--signal`, `--update`, `--upgrade`, `--rollback` and `--doctor` are not available.
 - `SIGHUP` (`docker kill -s HUP <container>`) still reloads the configuration in place.
   Changes that need a new process (listeners, gateways, the `admin`, `logging` or `tracing`
   blocks, listener TLS files) are logged and need a container restart.
@@ -552,7 +552,7 @@ the UNIX epoch, which mean the same on every replica.
 ## Bare Metal & Virtual Machines
 
 The packages and release archives are built with the default `upgrade` feature, which
-provides the PID file, `ophan -s <signal>`, `ophan --upgrade`, `ophan --doctor`, systemd
+provides the PID file, `ophan -s <signal>`, `ophan --update`/`--upgrade`/`--rollback`, `ophan --doctor`, systemd
 notify and the zero-downtime binary upgrade described below.
 
 ### Debian / Ubuntu (.deb)
@@ -684,20 +684,43 @@ The last applied reload is exported as `ophan_config_last_reload_success_timesta
 ## Upgrade
 
 ```bash
-sudo ophan --upgrade             # latest release
+sudo ophan --update              # newest release without breaking changes
+sudo ophan --upgrade             # newest release; asks before breaking changes
 sudo ophan --upgrade 0.1.32      # a given version
+sudo ophan --rollback            # back to the binary the last update replaced
+ophan --update --check           # only report; exit 1 when there is a release to install
 ```
 
-Downloads the release for this platform, verifies its SHA-256, checks that the new binary
-accepts the current configuration and replaces the binary atomically, keeping the previous
-one as `ophan.old`. Then it reloads the running instance (`SIGHUP`). `latest` never installs
-an older version. Installations managed by dpkg, Homebrew or a container are left to those
-tools.
+| Command              | Installs                                                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `--update`           | The newest release compatible with the installed one: the same minor while ophan is 0.x (`0.2.3` → `0.2.9`), the same major from 1.0 |
+| `--upgrade [latest]` | The newest release, even with breaking changes                                                                                       |
+| `--upgrade X.Y.Z`    | That release, also an older one or a pre-release                                                                                     |
+| `--rollback`         | The binary the last install replaced                                                                                                 |
+
+Drafts and pre-releases are never picked by `--update` or `--upgrade latest`. `--update`
+also tells when a newer release with breaking changes is available.
+
+Before installing a release with breaking changes (another minor while 0.x, another major
+from 1.0, in either direction), `--upgrade` shows the link to its release notes and asks.
+Without a terminal, as in a script or a timer, it refuses unless `--yes` is passed.
+
+Each install downloads the release for this platform, verifies its SHA-256, checks that the
+new binary reports the expected version and accepts the current configuration, and replaces
+the binary atomically, keeping the previous one as `ophan.old`. Then it reloads the running
+instance (`SIGHUP`). `--rollback` swaps `ophan.old` back the same way, after checking that it
+accepts the current configuration; the replaced binary becomes `ophan.old`, so a second
+rollback undoes the first.
+
+`--check` only reports what `--update` or `--upgrade` would install and exits `1` when there
+is something, `0` when ophan is up to date, so a monitoring check or a timer can use it.
+
+Installations managed by dpkg, Homebrew or a container are left to those tools.
 
 ## Zero-downtime Upgrade
 
 A reload (`SIGHUP`, `systemctl reload ophan` or `ophan -s reload`) hands the listeners over
-to a new process when the binary on disk was replaced (by `ophan --upgrade`, a package or a
+to a new process when the binary on disk was replaced (by `ophan --update`, `--upgrade`, `--rollback`, a package or a
 copy), when listeners, gateways or the `admin`, `logging` or `tracing` blocks changed, or when the TLS files of a
 listener changed; `ophan -s reload --all` (`SIGUSR2`) always does. The new binary first has
 to accept the current configuration; if it does not, the running process keeps serving and

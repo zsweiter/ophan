@@ -15,7 +15,8 @@ pub enum ExitCode {
     #[default]
     Ok,
 
-    /// A probe that does not pass. Container health checks only read `0` and `1`.
+    /// A probe that does not pass, or `--check` finding a release to install. Container
+    /// health checks only read `0` and `1`.
     Unhealthy = 1,
 
     /// The command was used incorrectly, e.g., with the wrong number of

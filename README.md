@@ -94,15 +94,20 @@ binary.
 Binaries installed from the tarball or the install script update themselves:
 
 ```bash
-sudo ophan --upgrade             # latest release
+sudo ophan --update              # newest release without breaking changes
+sudo ophan --upgrade             # newest release; asks before breaking changes
 sudo ophan --upgrade 0.1.32      # a given version
+sudo ophan --rollback            # back to the binary the last update replaced
+ophan --update --check           # only report; exit 1 when there is a release to install
 ```
 
-It downloads the release for this platform, verifies its SHA-256, checks that the new binary
-accepts the current configuration and replaces the binary atomically (the previous one stays as
-`ophan.old`). Then it reloads the running instance, which hands its listeners over to the new
-binary without dropping connections. `latest` never installs an older version. Installations
-managed by dpkg, Homebrew or a container image are left to those tools.
+`--update` stays on releases without breaking changes (the same minor while ophan is 0.x);
+`--upgrade` asks before crossing one, or takes `--yes` in scripts. Each install verifies the
+SHA-256, checks that the new binary accepts the current configuration and replaces the binary
+atomically (the previous one stays as `ophan.old`, which `--rollback` puts back). Then it
+reloads the running instance, which hands its listeners over to the new binary without
+dropping connections. Installations managed by dpkg, Homebrew or a container image are left to
+those tools.
 
 ### Linux / macOS — Manual
 

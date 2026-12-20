@@ -274,7 +274,7 @@ orchestrator above it. See [Deployment](/deployment#graceful-shutdown).
 | 3s wait + 5s for in-flight requests         | `shutdown { drain_delay = "2s"  timeout = "3s" }`                         |
 | Reload on `SIGHUP` only                     | `reload { watch = "10s" }`, and `SIGHUP`                                  |
 
-`-s/--signal`, `--upgrade` and `--doctor` are not available in the image. Remove the
+`-s/--signal`, `--update`, `--upgrade`, `--rollback` and `--doctor` are not available in the image. Remove the
 `/var/log/ophan` volume from your compose files and manifests. If you mount your own
 `master.conf`, add an `admin` block, or the image health check fails with exit code `78`:
 

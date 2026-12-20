@@ -124,42 +124,15 @@ fn main_entry() -> Result<(), ExitCode> {
         },
 
         #[cfg(all(unix, feature = "upgrade"))]
+        Some(Command::Update) => release::install(&app, ophan::sys::release::ReleaseTarget::Compatible),
+
+        #[cfg(all(unix, feature = "upgrade"))]
         Some(Command::Upgrade(ref target)) => {
-            use ophan::sys::release::{Release, ReleaseTarget};
-
-            if let Some(ref path) = app.config {
-                apply_config_path(path)?;
-            }
-            let config_path = config::get_config_path();
-
-            let release = Release::new(target.clone().unwrap_or(ReleaseTarget::Latest)).map_err(|e| {
-                eprintln!("Error: {e}");
-                ExitCode::OsErr
-            })?;
-
-            let installed = release.install(config_path).map_err(|e| {
-                eprintln!("Error: {e}");
-                ExitCode::Unavailable
-            })?;
-
-            let Some(version) = installed else {
-                println!("ophan {} is already installed", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            };
-
-            println!("Installed ophan {version} at {}", release.exe().display());
-
-            match Release::reload_running(app.pid_file.as_deref(), config_path) {
-                Ok(Some(pid)) => println!("PID {pid} is handing its listeners over to ophan {version}"),
-                Ok(None) => println!("No running instance found; start ophan to use the new version"),
-                Err(e) => {
-                    eprintln!("Error: the new binary is installed but the running instance was not reloaded: {e}");
-                    return Err(ExitCode::OsErr);
-                },
-            }
-
-            Ok(())
+            release::install(&app, target.clone().unwrap_or(ophan::sys::release::ReleaseTarget::Latest))
         },
+
+        #[cfg(all(unix, feature = "upgrade"))]
+        Some(Command::Rollback) => release::rollback(&app),
 
         #[cfg(all(unix, feature = "upgrade"))]
         Some(Command::Doctor) => {
@@ -209,5 +182,119 @@ fn main_entry() -> Result<(), ExitCode> {
             eprintln!("Error: 'systemd-setup' is not implemented yet");
             Err(ExitCode::Unavailable)
         },
+    }
+}
+
+#[cfg(all(unix, feature = "upgrade"))]
+mod release {
+    use std::io::{BufRead, IsTerminal, Write};
+    use std::path::Path;
+
+    use ophan::cli::CliApp;
+    use ophan::config;
+    use ophan::sys::error::ExitCode;
+    use ophan::sys::release::{Plan, Release, ReleaseTarget};
+
+    use super::apply_config_path;
+
+    /// `--update` and `--upgrade`.
+    pub fn install(app: &CliApp, target: ReleaseTarget) -> Result<(), ExitCode> {
+        let config_path = config_path(app)?;
+        let release = Release::new(target).map_err(fail(ExitCode::OsErr))?;
+        let resolution = release.resolve().map_err(fail(ExitCode::Unavailable))?;
+
+        if let Some(ref skipped) = resolution.skipped {
+            println!("ophan {skipped} is available with breaking changes: install it with --upgrade");
+        }
+
+        let Some(plan) = resolution.plan else {
+            println!("ophan {} is up to date", release.current());
+            return Ok(());
+        };
+
+        let breaking = if plan.is_breaking() { " (breaking changes)" } else { "" };
+        if app.check {
+            println!("ophan {} → {}{breaking}: {}", plan.from, plan.to, plan.notes_url());
+            return Err(ExitCode::Unhealthy);
+        }
+
+        if plan.is_breaking() && !app.yes && !confirm(&plan)? {
+            println!("Nothing installed");
+            return Ok(());
+        }
+        if plan.is_downgrade() {
+            println!("Installing {}, older than the installed {}", plan.to, plan.from);
+        }
+
+        release.install(&plan, config_path).map_err(fail(ExitCode::Unavailable))?;
+        println!("Installed ophan {} at {}", plan.to, release.exe().display());
+
+        reload(app, config_path, &plan.to.to_string())
+    }
+
+    /// `--rollback`.
+    pub fn rollback(app: &CliApp) -> Result<(), ExitCode> {
+        let config_path = config_path(app)?;
+        let release = Release::new(ReleaseTarget::Latest).map_err(fail(ExitCode::OsErr))?;
+
+        let version = release.rollback(config_path).map_err(fail(ExitCode::Unavailable))?;
+        let version = version.unwrap_or_else(|| "the previous version".into());
+        println!(
+            "Restored ophan {version} at {}; ophan {} is kept as the previous binary",
+            release.exe().display(),
+            release.current()
+        );
+
+        reload(app, config_path, &version)
+    }
+
+    fn config_path(app: &CliApp) -> Result<&'static Path, ExitCode> {
+        if let Some(ref path) = app.config {
+            apply_config_path(path)?;
+        }
+        Ok(config::get_config_path())
+    }
+
+    /// Asks before installing a release with breaking changes. Without a terminal it refuses:
+    /// scripts pass `--yes`.
+    fn confirm(plan: &Plan) -> Result<bool, ExitCode> {
+        let notice = format!(
+            "ophan {} → {} has breaking changes; read {} first",
+            plan.from,
+            plan.to,
+            plan.notes_url()
+        );
+
+        if !std::io::stdin().is_terminal() {
+            eprintln!("Error: {notice}, then pass --yes to install it");
+            return Err(ExitCode::Usage);
+        }
+
+        print!("{notice}.\nInstall it? [y/N] ");
+        let _ = std::io::stdout().flush();
+
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer).map_err(fail(ExitCode::OsErr))?;
+
+        Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+    }
+
+    fn reload(app: &CliApp, config_path: &Path, version: &str) -> Result<(), ExitCode> {
+        match Release::reload_running(app.pid_file.as_deref(), config_path) {
+            Ok(Some(pid)) => println!("PID {pid} is handing its listeners over to ophan {version}"),
+            Ok(None) => println!("No running instance found; start ophan to use ophan {version}"),
+            Err(e) => {
+                eprintln!("Error: the binary is installed but the running instance was not reloaded: {e}");
+                return Err(ExitCode::OsErr);
+            },
+        }
+        Ok(())
+    }
+
+    fn fail<E: std::fmt::Display>(code: ExitCode) -> impl Fn(E) -> ExitCode {
+        move |e| {
+            eprintln!("Error: {e}");
+            code
+        }
     }
 }

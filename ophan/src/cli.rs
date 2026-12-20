@@ -27,10 +27,24 @@ pub enum Command {
 
     #[cfg(all(unix, feature = "upgrade"))]
     #[arg(
+        flag = "--update",
+        help = "Install the newest release without breaking changes and hand the running instance over to it"
+    )]
+    Update,
+
+    #[cfg(all(unix, feature = "upgrade"))]
+    #[arg(
         flag = "--upgrade",
-        help = "Install a release ([latest] or X.Y.Z) and hand the running instance over to it"
+        help = "Install a release ([latest] or X.Y.Z), asking before breaking changes, and hand the running instance over to it"
     )]
     Upgrade(Option<ReleaseTarget>),
+
+    #[cfg(all(unix, feature = "upgrade"))]
+    #[arg(
+        flag = "--rollback",
+        help = "Put back the binary the last update replaced and hand the running instance over to it"
+    )]
+    Rollback,
 
     #[cfg(all(unix, feature = "upgrade"))]
     #[arg(short = "s", flag = "--signal", help = "Send control signal to running instance")]
@@ -52,6 +66,18 @@ pub struct CliApp {
     #[arg(flag = "--all", help = "With '-s reload': hand every listener over to a new process")]
     pub all: bool,
 
+    #[arg(
+        flag = "--check",
+        help = "With '--update' or '--upgrade': only report the release it would install; exit 1 when there is one"
+    )]
+    pub check: bool,
+
+    #[arg(
+        flag = "--yes",
+        help = "With '--upgrade': install a release with breaking changes without asking"
+    )]
+    pub yes: bool,
+
     #[arg(subcommand)]
     pub cmd: Option<Command>,
 }
@@ -68,6 +94,21 @@ impl CliApp {
         #[cfg(not(all(unix, feature = "upgrade")))]
         if self.all {
             return Err("The '--all' flag only applies to '-s reload'.".into());
+        }
+
+        #[cfg(all(unix, feature = "upgrade"))]
+        let (installs, upgrades) = (
+            matches!(self.cmd, Some(Command::Update | Command::Upgrade(_))),
+            matches!(self.cmd, Some(Command::Upgrade(_))),
+        );
+        #[cfg(not(all(unix, feature = "upgrade")))]
+        let (installs, upgrades) = (false, false);
+
+        if self.check && !installs {
+            return Err("The '--check' flag only applies to '--update' and '--upgrade'.".into());
+        }
+        if self.yes && !upgrades {
+            return Err("The '--yes' flag only applies to '--upgrade'.".into());
         }
         Ok(())
     }
@@ -104,6 +145,24 @@ mod tests {
             Some(Command::Probe(Some(Probe::Startup)))
         );
         assert!(parse(&["--probe", "healthy"]).is_err());
+    }
+
+    #[cfg(all(unix, feature = "upgrade"))]
+    #[test]
+    fn release_commands() {
+        assert_eq!(parse(&["--update"]).unwrap().cmd, Some(Command::Update));
+        assert_eq!(parse(&["--rollback"]).unwrap().cmd, Some(Command::Rollback));
+        assert_eq!(parse(&["--upgrade"]).unwrap().cmd, Some(Command::Upgrade(None)));
+        assert_eq!(
+            parse(&["--upgrade", "latest", "--yes"]).unwrap().cmd,
+            Some(Command::Upgrade(Some(ReleaseTarget::Latest)))
+        );
+
+        assert!(parse(&["--update", "--check"]).unwrap().check);
+        assert!(parse(&["--check", "--upgrade", "0.3.0"]).unwrap().check);
+        assert!(parse(&["--rollback", "--check"]).is_err());
+        assert!(parse(&["--update", "--yes"]).is_err());
+        assert!(parse(&["--check"]).is_err());
     }
 
     #[test]

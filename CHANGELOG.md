@@ -4,7 +4,7 @@ All notable changes to Ophan are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.2.3] - 2026-12-19
+## [0.3.0] - 2026-12-19
 
 ### Added
 
@@ -12,9 +12,20 @@ All notable changes to Ophan are documented here. The format follows
   listed audiences.
 - Route `timeouts { tunnel = "…" }`: read and write timeout of an upgraded WebSocket tunnel,
   on both sides (default `24h`).
+- `ophan --update`: installs the newest release without breaking changes (the same minor
+  while ophan is 0.x, the same major from 1.0) and tells when a newer one with breaking
+  changes is available.
+- `ophan --rollback`: puts back the binary the last update replaced (`ophan.old`), once it
+  accepts the current configuration, and reloads the running instance. A second rollback
+  undoes the first.
+- `--check` with `--update` or `--upgrade`: reports the release it would install without
+  installing it, and exits `1` when there is one.
 
 ### Changed
 
+- `ophan --upgrade` asks before installing a release with breaking changes, with a link to
+  its notes; without a terminal it refuses unless `--yes` is passed. Drafts and pre-releases
+  are never picked by `--update` or `--upgrade latest`.
 - **Breaking**: a route without `protocols` no longer accepts WebSocket. A handshake on it gets
   `426`; list it with `protocols = ["http1", "websocket"]`.
 - A WebSocket handshake whose `Origin` is not the host and port of the request gets `403`
@@ -210,7 +221,7 @@ confirmed finding). 11 vulnerabilities confirmed and fixed.
 
 See [Migrating to 0.2](docs/public/src/content/docs/migration-0.2.md).
 
-[0.2.3]: https://github.com/zsweiter/ophan/compare/v0.2.2...v0.2.3
+[0.3.0]: https://github.com/zsweiter/ophan/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/zsweiter/ophan/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/zsweiter/ophan/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/zsweiter/ophan/releases/tag/v0.2.0

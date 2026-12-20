@@ -1,22 +1,35 @@
-//! `ophan --upgrade`: installs a GitHub release over the installed binary.
+//! `ophan --update`, `--upgrade` and `--rollback`: install a GitHub release over the installed
+//! binary, or put the previous one back.
+//!
+//! `--update` installs the newest release compatible with the running one: the same minor
+//! while ophan is 0.x, the same major from 1.0. `--upgrade` installs the newest release, or a
+//! given one, and asks before crossing a breaking change. Drafts and pre-releases are never
+//! picked; a pre-release is installed only by naming it.
 //!
 //! The release archive and its `.sha256` are downloaded with `curl`, the checksum is verified,
 //! and the new binary must report the expected version and accept the current configuration
-//! before it replaces the installed one. The previous binary is kept next to it as `ophan.old`.
-//! The running instance then gets `SIGHUP` and hands its listeners over to the new binary.
+//! before it replaces the installed one. The previous binary is kept next to it as `ophan.old`,
+//! which `--rollback` swaps back. The running instance then gets `SIGHUP` and hands its
+//! listeners over to the new binary.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 
+use semver::Version;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Release requested by `--upgrade`.
+/// Release requested by `--update` or `--upgrade`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseTarget {
+    /// The newest release without breaking changes (`--update`).
+    Compatible,
+    /// The newest release (`--upgrade`, `--upgrade latest`).
     Latest,
-    Version(String),
+    /// A given release (`--upgrade X.Y.Z`).
+    Version(Version),
 }
 
 impl FromStr for ReleaseTarget {
@@ -27,63 +40,133 @@ impl FromStr for ReleaseTarget {
             return Ok(Self::Latest);
         }
 
-        let version = s.strip_prefix('v').unwrap_or(s);
-        let valid = version.starts_with(|c: char| c.is_ascii_digit())
-            && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
-
-        if valid {
-            Ok(Self::Version(version.to_string()))
-        } else {
-            Err("expected 'latest' or a version like 0.1.32")
-        }
+        Version::parse(s.strip_prefix('v').unwrap_or(s))
+            .map(Self::Version)
+            .map_err(|_| "expected 'latest' or a version like 0.1.32")
     }
+}
+
+/// Move from the installed version to another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub from: Version,
+    pub to: Version,
+}
+
+impl Plan {
+    /// Whether `to` may need changes in the configuration: another minor while 0.x, another
+    /// major from 1.0, in either direction.
+    pub fn is_breaking(&self) -> bool {
+        !Release::compatible(&self.from, &self.to)
+    }
+
+    pub fn is_downgrade(&self) -> bool {
+        self.to < self.from
+    }
+
+    /// Release page with the notes of `to`.
+    pub fn notes_url(&self) -> String {
+        format!("https://github.com/{}/releases/tag/v{}", Release::REPO, self.to)
+    }
+}
+
+/// What a target resolves to against the published releases.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Resolution {
+    /// `None` when the installed version is already the one requested.
+    pub plan: Option<Plan>,
+    /// For [`ReleaseTarget::Compatible`]: a newer release that `--update` skips because it has
+    /// breaking changes.
+    pub skipped: Option<Version>,
+}
+
+/// Fields of a release in the GitHub releases API.
+#[derive(Deserialize)]
+struct PublishedRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 pub struct Release {
     exe: PathBuf,
     target: ReleaseTarget,
+    current: Version,
 }
 
 impl Release {
     const REPO: &str = "zsweiter/ophan";
-    const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
     pub fn new(target: ReleaseTarget) -> Result<Self, String> {
         let exe = std::env::current_exe()
             .and_then(fs::canonicalize)
             .map_err(|e| format!("cannot locate the ophan binary: {e}"))?;
+        let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| format!("invalid ophan version: {e}"))?;
 
-        Ok(Self { exe, target })
+        Ok(Self { exe, target, current })
     }
 
     pub fn exe(&self) -> &Path {
         &self.exe
     }
 
-    /// Installs the requested release. Returns `None` when that version is already installed.
-    pub fn install(&self, config: &Path) -> Result<Option<String>, String> {
-        self.ensure_self_managed()?;
+    pub fn current(&self) -> &Version {
+        &self.current
+    }
 
-        let version = match &self.target {
-            ReleaseTarget::Latest => Self::latest_version()?,
-            ReleaseTarget::Version(version) => version.clone(),
+    /// Resolves the target. Only `Compatible` and `Latest` query GitHub.
+    pub fn resolve(&self) -> Result<Resolution, String> {
+        if let ReleaseTarget::Version(version) = &self.target {
+            return Ok(Self::select(&[], &self.current, &ReleaseTarget::Version(version.clone())));
+        }
+
+        let published = Self::published()?;
+        Ok(Self::select(&published, &self.current, &self.target))
+    }
+
+    /// Picks the release `target` names among the `published` stable releases.
+    fn select(published: &[Version], current: &Version, target: &ReleaseTarget) -> Resolution {
+        let newest = |compatible_only: bool| {
+            published
+                .iter()
+                .filter(|v| *v > current && (!compatible_only || Self::compatible(current, v)))
+                .max()
+                .cloned()
         };
 
-        if version == Self::CURRENT {
-            return Ok(None);
-        }
-
-        match (&self.target, Self::is_newer(&version, Self::CURRENT)) {
-            (ReleaseTarget::Latest, false) => {
-                return Err(format!(
-                    "the latest published release ({version}) is older than the installed {}; pass a version to install it anyway",
-                    Self::CURRENT
-                ));
+        let (to, skipped) = match target {
+            ReleaseTarget::Version(version) => (Some(version.clone()).filter(|v| v != current), None),
+            ReleaseTarget::Latest => (newest(false), None),
+            ReleaseTarget::Compatible => {
+                let to = newest(true);
+                let skipped = newest(false).filter(|latest| Some(latest) != to.as_ref());
+                (to, skipped)
             },
-            (ReleaseTarget::Version(_), false) => println!("Installing {version}, older than the installed {}", Self::CURRENT),
-            _ => {},
-        }
+        };
 
+        Resolution {
+            plan: to.map(|to| Plan { from: current.clone(), to }),
+            skipped,
+        }
+    }
+
+    /// Whether `b` keeps the configuration of `a` working: the same minor while 0.x, the same
+    /// major from 1.0.
+    fn compatible(a: &Version, b: &Version) -> bool {
+        if a.major == 0 || b.major == 0 {
+            a.major == b.major && a.minor == b.minor
+        } else {
+            a.major == b.major
+        }
+    }
+
+    /// Installs the release of `plan`.
+    pub fn install(&self, plan: &Plan, config: &Path) -> Result<(), String> {
+        self.ensure_self_managed()?;
+
+        let version = plan.to.to_string();
         let package = Self::package_name(&version)?;
         let url = format!(
             "https://github.com/{}/releases/download/v{version}/{package}.tar.gz",
@@ -105,10 +188,25 @@ impl Release {
         )?;
 
         let binary = work.path().join(&package).join("ophan");
-        Self::check_binary(&binary, &version, config)?;
-        self.replace_with(&binary)?;
+        Self::check_binary(&binary, Some(&version), config)?;
+        self.replace_with(&binary)
+    }
 
-        Ok(Some(version))
+    /// Puts back the binary the last install replaced (`ophan.old`), which must accept
+    /// `config`; the replaced one becomes `ophan.old`, so a second rollback undoes the first.
+    /// Returns the version the restored binary reports.
+    pub fn rollback(&self, config: &Path) -> Result<Option<String>, String> {
+        self.ensure_self_managed()?;
+
+        let backup = self.backup_path()?;
+        if !backup.is_file() {
+            return Err(format!("no previous binary at {}: nothing to roll back to", backup.display()));
+        }
+
+        let version = Self::check_binary(&backup, None, config)?;
+        self.replace_with(&backup)?;
+
+        Ok(version)
     }
 
     /// Sends `SIGHUP` to the instance recorded in the PID file, which hands its listeners
@@ -149,8 +247,9 @@ impl Release {
         Ok(())
     }
 
-    fn latest_version() -> Result<String, String> {
-        let url = format!("https://api.github.com/repos/{}/releases/latest", Self::REPO);
+    /// Stable releases published on GitHub (no drafts, no pre-releases), in any order.
+    fn published() -> Result<Vec<Version>, String> {
+        let url = format!("https://api.github.com/repos/{}/releases?per_page=100", Self::REPO);
         let output = Command::new("curl")
             .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-H", "Accept: application/vnd.github+json"])
             .arg(&url)
@@ -159,33 +258,26 @@ impl Release {
 
         if !output.status.success() {
             return Err(format!(
-                "cannot query the latest release: {}",
+                "cannot list the releases: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
 
-        let body = String::from_utf8_lossy(&output.stdout);
-        Self::tag_name(&body).ok_or_else(|| "the latest release has no tag".to_string())
+        Self::stable_versions(&output.stdout)
     }
 
-    /// Version in the `tag_name` field of a GitHub release response.
-    fn tag_name(body: &str) -> Option<String> {
-        let rest = &body[body.find("\"tag_name\"")? + "\"tag_name\"".len()..];
-        let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-        let tag = &rest[..rest.find('"')?];
+    /// Versions of the stable releases in a GitHub releases response. Tags that are not a
+    /// version are skipped.
+    fn stable_versions(body: &[u8]) -> Result<Vec<Version>, String> {
+        let releases: Vec<PublishedRelease> =
+            serde_json::from_slice(body).map_err(|e| format!("unexpected answer from GitHub: {e}"))?;
 
-        Some(tag.strip_prefix('v').unwrap_or(tag).to_string())
-    }
-
-    /// Semantic version order: numeric `major.minor.patch`, and a pre-release before its release.
-    fn is_newer(candidate: &str, current: &str) -> bool {
-        fn parts(version: &str) -> (Vec<u64>, bool) {
-            let (core, pre) = version.split_once('-').map_or((version, None), |(c, p)| (c, Some(p)));
-            let numbers = core.split('.').map(|n| n.parse().unwrap_or(0)).collect();
-            (numbers, pre.is_none())
-        }
-
-        parts(candidate) > parts(current)
+        Ok(releases
+            .into_iter()
+            .filter(|r| !r.draft && !r.prerelease)
+            .filter_map(|r| Version::parse(r.tag_name.strip_prefix('v').unwrap_or(&r.tag_name)).ok())
+            .filter(|v| v.pre.is_empty())
+            .collect())
     }
 
     /// `ophan-{version}-{os}-{arch}`, the release package built for this platform.
@@ -228,31 +320,46 @@ impl Release {
         Ok(())
     }
 
-    /// The new binary must run and accept the current configuration. A binary that reports its
-    /// version must report `version`; releases whose CLI lacks `--version` only get a warning.
-    fn check_binary(binary: &Path, version: &str, config: &Path) -> Result<(), String> {
+    /// The binary must run and accept the current configuration. A binary that reports its
+    /// version must report `expected`; releases whose CLI lacks `--version` only get a warning.
+    /// Returns the version it reports.
+    fn check_binary(binary: &Path, expected: Option<&str>, config: &Path) -> Result<Option<String>, String> {
         let output = Command::new(binary)
             .arg("--version")
             .output()
-            .map_err(|e| format!("the new binary does not run: {e}"))?;
+            .map_err(|e| format!("{} does not run: {e}", binary.display()))?;
 
-        let reported = String::from_utf8_lossy(&output.stdout);
-        match reported.split_whitespace().nth(1) {
-            Some(found) if output.status.success() && found != version => {
-                return Err(format!("the new binary reports ophan {found}, expected {version}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let reported = output.status.success().then(|| stdout.split_whitespace().nth(1)).flatten();
+        match (reported, expected) {
+            (Some(found), Some(expected)) if found != expected => {
+                return Err(format!("the new binary reports ophan {found}, expected {expected}"));
             },
-            Some(_) if output.status.success() => {},
-            _ => eprintln!("Warning: ophan {version} does not report its version; checking that it runs instead"),
+            (None, _) => eprintln!(
+                "Warning: {} does not report its version; checking that it runs instead",
+                binary.display()
+            ),
+            _ => {},
         }
 
         if config.exists() {
             Self::run(
                 Command::new(binary).arg("-t").arg("-c").arg(config),
-                "validate the current configuration with the new binary",
-            )
+                &format!("validate {} with {}", config.display(), binary.display()),
+            )?;
         } else {
-            Self::run(Command::new(binary).arg("--help"), "run the new binary")
+            Self::run(Command::new(binary).arg("--help"), &format!("run {}", binary.display()))?;
         }
+
+        Ok(reported.map(str::to_string))
+    }
+
+    /// `ophan.old` next to the installed binary.
+    fn backup_path(&self) -> Result<PathBuf, String> {
+        let dir = self.exe.parent().ok_or("the binary has no parent directory")?;
+        let name = self.exe.file_name().ok_or("the binary has no file name")?.to_string_lossy();
+
+        Ok(dir.join(format!("{name}.old")))
     }
 
     /// Swaps the installed binary atomically and keeps the previous one as `<name>.old`.
@@ -261,7 +368,7 @@ impl Release {
         let name = self.exe.file_name().ok_or("the binary has no file name")?.to_string_lossy().into_owned();
 
         let staged = dir.join(format!(".{name}.new"));
-        let backup = dir.join(format!("{name}.old"));
+        let backup = self.backup_path()?;
         let capabilities = Self::capabilities(&self.exe);
 
         let mode = fs::metadata(&self.exe)
@@ -339,28 +446,91 @@ impl Drop for WorkDir {
 mod tests {
     use super::*;
 
+    fn v(version: &str) -> Version {
+        Version::parse(version).unwrap()
+    }
+
+    fn plan(from: &str, to: &str) -> Option<Plan> {
+        Some(Plan { from: v(from), to: v(to) })
+    }
+
     #[test]
     fn parses_release_targets() {
         assert_eq!("latest".parse(), Ok(ReleaseTarget::Latest));
-        assert_eq!("v0.1.32".parse(), Ok(ReleaseTarget::Version("0.1.32".into())));
-        assert_eq!("0.2.0-rc.1".parse(), Ok(ReleaseTarget::Version("0.2.0-rc.1".into())));
+        assert_eq!("v0.1.32".parse(), Ok(ReleaseTarget::Version(v("0.1.32"))));
+        assert_eq!("0.2.0-rc.1".parse(), Ok(ReleaseTarget::Version(v("0.2.0-rc.1"))));
         assert!("../../etc".parse::<ReleaseTarget>().is_err());
         assert!("1.0/x".parse::<ReleaseTarget>().is_err());
+        assert!("0.2".parse::<ReleaseTarget>().is_err());
     }
 
     #[test]
-    fn orders_versions() {
-        assert!(Release::is_newer("0.1.32", "0.1.31"));
-        assert!(Release::is_newer("0.2.0", "0.1.99"));
-        assert!(!Release::is_newer("0.1.3", "0.1.31"));
-        assert!(Release::is_newer("0.1.31", "0.1.31-rc.1"));
-        assert!(!Release::is_newer("0.1.31-rc.1", "0.1.31"));
+    fn compatibility_follows_semver() {
+        assert!(Release::compatible(&v("0.2.3"), &v("0.2.9")));
+        assert!(!Release::compatible(&v("0.2.3"), &v("0.3.0")));
+        assert!(!Release::compatible(&v("0.9.0"), &v("1.0.0")));
+        assert!(Release::compatible(&v("1.2.0"), &v("1.9.4")));
+        assert!(!Release::compatible(&v("1.9.4"), &v("2.0.0")));
+        assert!(Plan { from: v("0.3.0"), to: v("0.2.9") }.is_breaking());
     }
 
     #[test]
-    fn reads_tag_name() {
-        let body = r#"{"url":"x","tag_name": "v0.1.32","name":"Release"}"#;
-        assert_eq!(Release::tag_name(body).as_deref(), Some("0.1.32"));
-        assert_eq!(Release::tag_name("{}"), None);
+    fn update_stays_on_the_compatible_line() {
+        let published = [v("0.2.1"), v("0.2.5"), v("0.2.4"), v("0.3.0"), v("0.3.1")];
+
+        let resolution = Release::select(&published, &v("0.2.3"), &ReleaseTarget::Compatible);
+        assert_eq!(resolution.plan, plan("0.2.3", "0.2.5"));
+        assert_eq!(resolution.skipped, Some(v("0.3.1")));
+
+        let resolution = Release::select(&published, &v("0.2.5"), &ReleaseTarget::Compatible);
+        assert_eq!(resolution.plan, None);
+        assert_eq!(resolution.skipped, Some(v("0.3.1")));
+
+        let resolution = Release::select(&published, &v("0.3.1"), &ReleaseTarget::Compatible);
+        assert_eq!(resolution, Resolution::default());
+    }
+
+    #[test]
+    fn upgrade_takes_the_newest_release() {
+        let published = [v("0.2.5"), v("0.3.1"), v("0.3.0")];
+
+        assert_eq!(
+            Release::select(&published, &v("0.2.3"), &ReleaseTarget::Latest).plan,
+            plan("0.2.3", "0.3.1")
+        );
+        assert_eq!(Release::select(&published, &v("0.3.1"), &ReleaseTarget::Latest).plan, None);
+        assert_eq!(
+            Release::select(&published, &v("0.4.0-dev"), &ReleaseTarget::Latest).plan,
+            None
+        );
+        assert_eq!(
+            Release::select(&published, &v("0.3.1-rc.2"), &ReleaseTarget::Latest).plan,
+            plan("0.3.1-rc.2", "0.3.1")
+        );
+    }
+
+    #[test]
+    fn a_named_version_is_installed_as_is() {
+        let target = ReleaseTarget::Version(v("0.2.1"));
+        let resolution = Release::select(&[], &v("0.2.3"), &target);
+        assert_eq!(resolution.plan, plan("0.2.3", "0.2.1"));
+        assert!(resolution.plan.unwrap().is_downgrade());
+
+        assert_eq!(Release::select(&[], &v("0.2.1"), &target).plan, None);
+    }
+
+    #[test]
+    fn reads_stable_versions() {
+        let body = br#"[
+            {"tag_name": "v0.3.0", "draft": false, "prerelease": false},
+            {"tag_name": "v0.3.1-rc.1", "draft": false, "prerelease": true},
+            {"tag_name": "v0.3.1", "draft": true, "prerelease": false},
+            {"tag_name": "0.2.5", "draft": false, "prerelease": false},
+            {"tag_name": "v0.2.6-beta", "draft": false, "prerelease": false},
+            {"tag_name": "nightly", "draft": false, "prerelease": false}
+        ]"#;
+
+        assert_eq!(Release::stable_versions(body), Ok(vec![v("0.3.0"), v("0.2.5")]));
+        assert!(Release::stable_versions(b"{\"message\": \"rate limited\"}").is_err());
     }
 }

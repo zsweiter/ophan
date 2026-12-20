@@ -1,6 +1,6 @@
 [package]
 name = "ophan"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 
 description = "High-performance reverse proxy, API gateway and load balancer"
@@ -58,6 +58,7 @@ pest = { workspace = true }
 pest_derive = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+semver = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
