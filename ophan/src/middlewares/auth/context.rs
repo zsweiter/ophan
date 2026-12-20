@@ -63,4 +63,11 @@ pub struct RefreshedTokens {
     /// Lifetime of the refresh token, if reported by the provider
     /// (`refresh_expires_in`).
     pub refresh_expires_in: Option<Duration>,
+
+    /// Index of the source the expired access token was read from; `None` when the request
+    /// carried only the refresh token.
+    pub access_source: Option<usize>,
+
+    /// Whether the session is DPoP-bound.
+    pub dpop: bool,
 }

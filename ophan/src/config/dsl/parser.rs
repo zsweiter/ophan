@@ -1695,8 +1695,16 @@ fn parse_raw_inject_targets(pair: pest::iterators::Pair<Rule>) -> Vec<RawInjectT
     for dest in pair.into_inner() {
         match dest.as_rule() {
             Rule::inject_header => {
-                let name = extract_str(dest.into_inner().next().unwrap().into_inner().next().unwrap());
-                targets.push(RawInjectTarget::Header { name });
+                let mut name = "";
+                let mut prefix = None;
+                for field in dest.into_inner() {
+                    match field.as_rule() {
+                        Rule::inject_header_name => name = extract_str(field.into_inner().next().unwrap()),
+                        Rule::inject_header_prefix => prefix = Some(extract_str(field.into_inner().next().unwrap())),
+                        _ => {},
+                    }
+                }
+                targets.push(RawInjectTarget::Header { name, prefix });
             },
             Rule::inject_cookie => {
                 targets.push(RawInjectTarget::Cookie(parse_raw_cookie_config(dest)));
@@ -1710,7 +1718,9 @@ fn parse_raw_inject_targets(pair: pest::iterators::Pair<Rule>) -> Vec<RawInjectT
 
 fn parse_raw_cookie_config(pair: pest::iterators::Pair<Rule>) -> RawCookieConfig {
     let mut name = "";
+    let mut prefix = None;
     let mut path = None;
+    let mut domain = None;
     let mut secure = None;
     let mut http_only = None;
     let mut same_site = None;
@@ -1720,8 +1730,14 @@ fn parse_raw_cookie_config(pair: pest::iterators::Pair<Rule>) -> RawCookieConfig
             Rule::inject_cookie_name => {
                 name = extract_str(field.into_inner().next().unwrap());
             },
+            Rule::inject_cookie_prefix => {
+                prefix = Some(extract_str(field.into_inner().next().unwrap()));
+            },
             Rule::inject_cookie_path => {
                 path = Some(extract_str(field.into_inner().next().unwrap()));
+            },
+            Rule::inject_cookie_domain => {
+                domain = Some(extract_str(field.into_inner().next().unwrap()));
             },
             Rule::inject_cookie_secure => {
                 secure = Some(extract_str(field.into_inner().next().unwrap()) == "true");
@@ -1736,7 +1752,7 @@ fn parse_raw_cookie_config(pair: pest::iterators::Pair<Rule>) -> RawCookieConfig
         }
     }
 
-    RawCookieConfig { name, path, secure, http_only, same_site }
+    RawCookieConfig { name, prefix, path, domain, secure, http_only, same_site }
 }
 
 fn parse_raw_rules(pair: pest::iterators::Pair<Rule>) -> Vec<RawWafRule> {
@@ -2892,6 +2908,7 @@ policy auth "default" {
                 cookie {
                     name = "op_refresh"
                     path = "/"
+                    domain = "example.com"
                     http_only = true
                     secure = true
                 }
@@ -2913,7 +2930,7 @@ policy auth "default" {
                 assert_eq!(inject.refresh_token.len(), 1);
                 assert!(matches!(
                     inject.access_token[0],
-                    RawInjectTarget::Header { name: "X-Access-Token" }
+                    RawInjectTarget::Header { name: "X-Access-Token", prefix: None }
                 ));
                 match &inject.access_token[1] {
                     RawInjectTarget::Cookie(cookie) => {
@@ -2928,6 +2945,7 @@ policy auth "default" {
                 match &inject.refresh_token[0] {
                     RawInjectTarget::Cookie(cookie) => {
                         assert_eq!(cookie.name, "op_refresh");
+                        assert_eq!(cookie.domain, Some("example.com"));
                         assert_eq!(cookie.same_site, None);
                     },
                     other => panic!("expected a cookie, got {other:?}"),

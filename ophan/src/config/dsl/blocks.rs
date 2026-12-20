@@ -771,14 +771,16 @@ pub struct RawInjectConfig<'a> {
 
 #[derive(Debug, Clone)]
 pub enum RawInjectTarget<'a> {
-    Header { name: &'a str },
+    Header { name: &'a str, prefix: Option<&'a str> },
     Cookie(RawCookieConfig<'a>),
 }
 
 #[derive(Debug, Clone)]
 pub struct RawCookieConfig<'a> {
     pub name: &'a str,
+    pub prefix: Option<&'a str>,
     pub path: Option<&'a str>,
+    pub domain: Option<&'a str>,
     pub http_only: Option<bool>,
     pub secure: Option<bool>,
     pub same_site: Option<&'a str>,

@@ -361,12 +361,16 @@ inject_target = _{ inject_access_token | inject_refresh_token }
 inject_access_token = { "access_token" ~ "{" ~ inject_dest* ~ "}" }
 inject_refresh_token = { "refresh_token" ~ "{" ~ inject_dest* ~ "}" }
 inject_dest = _{ inject_header | inject_cookie }
-inject_header = { "header" ~ "{" ~ inject_header_name ~ "}" }
+inject_header = { "header" ~ "{" ~ inject_header_entry* ~ "}" }
+inject_header_entry = _{ inject_header_name | inject_header_prefix }
 inject_header_name = { "name" ~ "=" ~ string }
+inject_header_prefix = { "prefix" ~ "=" ~ string }
 inject_cookie = { "cookie" ~ "{" ~ inject_cookie_entry* ~ "}" }
-inject_cookie_entry = _{ inject_cookie_name | inject_cookie_path | inject_cookie_secure | inject_cookie_http_only | inject_cookie_same_site }
+inject_cookie_entry = _{ inject_cookie_name | inject_cookie_prefix | inject_cookie_path | inject_cookie_domain | inject_cookie_secure | inject_cookie_http_only | inject_cookie_same_site }
 inject_cookie_name = { "name" ~ "=" ~ string }
+inject_cookie_prefix = { "prefix" ~ "=" ~ string }
 inject_cookie_path = { "path" ~ "=" ~ string }
+inject_cookie_domain = { "domain" ~ "=" ~ string }
 inject_cookie_secure = { "secure" ~ "=" ~ boolean }
 inject_cookie_http_only = { "http_only" ~ "=" ~ boolean }
 inject_cookie_same_site = { "same_site" ~ "=" ~ string }

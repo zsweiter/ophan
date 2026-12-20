@@ -4,6 +4,37 @@ All notable changes to Ophan are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-20
+
+### Added
+
+- `refresh { inject { … cookie { domain = "…" } } }`: shares the cookie with the subdomains of
+  that domain. Without it the cookie stays on the host that answered.
+- `refresh { inject { … } }`: `prefix` on `header` (an authentication scheme) and `cookie`
+  destinations. Without it, a destination takes the prefix of the source with the same name, so
+  a cookie read with `prefix = "tk_"` is written back as `tk_<token>`.
+- A request that carries an auth cookie name twice (two cookies that differ in `Domain` or
+  `Path`) logs a warning, at most once a minute.
+
+### Changed
+
+- `policy auth`, `refresh`: without `sources`, the refresh token is read from the cookie
+  `refresh_token`, instead of never being read.
+- After a refresh, the upstream receives the new access token where the request carried the
+  expired one. After a DPoP refresh, the access token and the `DPoP` proof are removed instead.
+- Inject cookies named `__Host-` or `__Secure-` are checked against the attributes the browser
+  requires.
+
+### Fixed
+
+- `policy auth`, `refresh`: without `inject`, refreshed tokens were dropped, so the client kept
+  presenting the old refresh token, which a provider that rotates refresh tokens takes as a
+  reuse. They now go back the way they came: the same cookie, the same header, or
+  `X-Access-Token` / `X-Refresh-Token` for `Authorization`. A source without a response
+  counterpart (a query parameter) needs `inject`, or the configuration is rejected.
+- A header `prefix` is written as a scheme with one space before the token, so `"Token"` and
+  `"Token "` give the same `Token <token>`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
@@ -221,6 +252,7 @@ confirmed finding). 11 vulnerabilities confirmed and fixed.
 
 See [Migrating to 0.2](docs/public/src/content/docs/migration-0.2.md).
 
+[0.3.1]: https://github.com/zsweiter/ophan/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zsweiter/ophan/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/zsweiter/ophan/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/zsweiter/ophan/compare/v0.2.0...v0.2.1

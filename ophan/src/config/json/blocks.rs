@@ -480,7 +480,11 @@ pub struct RawInjectConfig<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RawInjectTarget<'a> {
-    Header { name: &'a str },
+    Header {
+        name: &'a str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<&'a str>,
+    },
     Cookie(RawCookieConfig<'a>),
 }
 
@@ -489,7 +493,11 @@ pub enum RawInjectTarget<'a> {
 pub struct RawCookieConfig<'a> {
     pub name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

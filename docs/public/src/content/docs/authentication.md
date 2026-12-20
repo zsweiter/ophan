@@ -207,7 +207,7 @@ For a Bearer session, when a request arrives:
 
 1. If the access token is valid, the request goes through as usual.
 2. If the access token is missing, expired or has an invalid signature, and the request carries a refresh token, Ophan sends it to the token endpoint (`grant_type=refresh_token`, with `client_id` and, if set, `client_secret`).
-3. If the provider returns new tokens, Ophan validates the new access token. The request then goes through with the new claims, and the new tokens go back to the client in the response, wherever `inject` says.
+3. If the provider returns new tokens, Ophan validates the new access token. The request then goes through with the new claims and the new access token, and the new tokens go back to the client in the response: the way they came, or wherever `inject` says.
 4. If the provider rejects the refresh token (`invalid_grant`: expired or revoked), the client gets `401` and has to log in again. If the provider can't be reached or answers with any other error, such as `invalid_client` for wrong client credentials, the client gets `502`.
 
 ```hcl
@@ -219,15 +219,17 @@ policy auth "session" {
 
     refresh {
         sources { cookie { name = "op_refresh" } }   # where the refresh token is read from
-        inject { ... }                               # where the new tokens are sent
+        inject { ... }                               # where the new tokens are sent (optional)
     }
 }
 ```
 
-The block turns the refresh flow on. Its other fields are optional:
+The block turns the refresh flow on. Its fields are optional:
 
 | Field      | Default                                                                                                                                                    |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sources`  | the cookie `refresh_token`                                                                                                                                 |
+| `inject`   | each token goes back the way it came (see below)                                                                                                           |
 | `enabled`  | `true`; `false` keeps the block but turns the flow off                                                                                                     |
 | `endpoint` | the `token_endpoint` of the discovery document: the `oidc` mode's `discovery_url`, or `<issuer>/.well-known/openid-configuration` with `jwks` and `static` |
 | `dpop_header` | `DPoP-Refresh`: the request header that carries the client's proof for the token endpoint when a [DPoP](/dpop#refresh-tokens) session is refreshed |
@@ -236,12 +238,25 @@ A `refresh` block without `client_id` is a configuration error. `refresh.sources
 
 ### Inject: returning the new tokens
 
-`inject` decides where the refreshed tokens go in the **response to the client**, so the next request carries them. `access_token` and `refresh_token` each list one or more destinations:
+The refreshed tokens go back in the **response to the client**, so the next request carries them. Without `inject`, or for the token `inject` does not list, each token goes back the way it came:
+
+| The token came in                          | It goes back in                                                   |
+| ------------------------------------------ | ----------------------------------------------------------------- |
+| a cookie                                   | `Set-Cookie` with that name and the default attributes below      |
+| a header, such as `X-Refresh-Token`        | the same response header, with the same `prefix` as its scheme: `<prefix> <token>` |
+| `Authorization` (`Bearer` or `DPoP`)       | `X-Access-Token` (`X-Refresh-Token` for a refresh token)          |
+| a query parameter, or a cookie with `prefix` | nowhere: the configuration is rejected until `inject` names a destination |
+
+With several `sources`, the access token goes back in the one the request used; when the request carried only the refresh token, in the first one. A client that cannot read the new tokens keeps sending the expired ones, and with a provider that rotates refresh tokens the next refresh presents a token the provider already replaced: it takes that as a reuse and ends the session.
+
+`inject` sets the destinations explicitly. `access_token` and `refresh_token` each list one or more:
 
 | Destination | Response field                    | Typical client                      |
 | ----------- | --------------------------------- | ----------------------------------- |
 | `header`    | `<name>: <token>`                 | mobile apps, CLIs, server-to-server |
 | `cookie`    | `Set-Cookie: <name>=<token>; ...` | browsers                            |
+
+Both take an optional `prefix`, so the next request presents the token the way `sources` reads it. In a `header` it is an authentication scheme, written with one space before the token (`prefix = "Token"` writes `Token <token>`); in a `cookie` it is written right before the token (`prefix = "tk_"` writes `tk_<token>`) and may only use characters a cookie value carries, without spaces, quotes, `,`, `;` or `\`. A destination without `prefix` takes the one of the source with the same name: `inject { access_token { cookie { name = "op" } } }` writes `tk_<token>` when `sources` reads the cookie `op` with `prefix = "tk_"`.
 
 Cookie attributes:
 
@@ -249,9 +264,21 @@ Cookie attributes:
 | ----------- | ---------- | ------------------------------------------------------------------ |
 | `name`      | (required) |                                                                    |
 | `path`      | `"/"`      | narrow it for the refresh cookie, e.g. `"/auth"`                   |
+| `domain`    | none       | the cookie stays on the host that answered; see below             |
 | `secure`    | `true`     | only sent over HTTPS                                               |
 | `http_only` | `true`     | not readable from JavaScript                                       |
 | `same_site` | `"Strict"` | `"Strict"`, `"Lax"` or `"None"`; `"None"` requires `secure = true` |
+
+#### Cookies across subdomains
+
+`SameSite` does not separate subdomains: `app.example.com`, `api.example.com` and `example.com` are the same site, so a `Strict` cookie of `api.example.com` is sent on a `fetch` from `app.example.com` (with `credentials: "include"` and a CORS policy that allows credentials). Which hosts get the cookie is decided by `Domain`:
+
+- **Without `domain`** (the default) the cookie only goes back to the host that set it. `app.example.com` cannot read it, nor receive it on its own requests; it asks the API (`GET /me`) whether there is a session.
+- **With `domain = "example.com"`** every subdomain receives the token, including a forgotten or taken-over one. Prefer serving the app and the API from one host behind Ophan (`example.com/` and `example.com/api/*`), or a cookie without the token (`logged_in=1`) to tell the frontend there is a session.
+
+A name starting with `__Host-` makes the browser enforce a host-only, `Secure` cookie on `/`; Ophan rejects a `__Host-` cookie with `domain`, another `path` or `secure = false`, and a `__Secure-` cookie with `secure = false`.
+
+The login backend must set the first cookies with the same `name`, `domain` and `path` that Ophan uses. A cookie that differs in `domain` or `path` is a different cookie: the browser keeps both and sends both, and Ophan reads the first one, which may hold a refresh token the provider already rotated. Ophan logs a warning, at most once a minute, when a request carries a cookie name twice.
 
 `Max-Age` comes from the provider: `expires_in` for the access token, and `refresh_expires_in` for the refresh token. If the provider doesn't send `refresh_expires_in`, the refresh cookie lasts for the browser session. The refresh token is injected only when the provider issues a new one (rotation).
 
@@ -349,7 +376,9 @@ A gateway serving both web and mobile clients uses one policy for each, assigned
 
 ### What the upstream receives
 
-The upstream receives the claims of the new token in `x-user-claims`. The request's original headers and cookies are forwarded as they came, so they still hold the expired token. An upstream behind Ophan should trust `x-user-claims` and not validate the token again. Ophan removes any `x-user-claims` header sent by the client.
+The upstream receives the claims of the new token in `x-user-claims`, and the new access token where the request carried the expired one: the same header, with its scheme or `prefix`, or the same cookie. A token read from a query parameter is forwarded as it came. Other headers and cookies, including the refresh token, are forwarded as they came.
+
+After a [DPoP](/dpop#refresh-tokens) refresh, the access token and the `DPoP` proof are removed instead: the client signed the proof for the expired token, so the pair would not verify. An upstream behind Ophan should trust `x-user-claims` and not validate the token again. Ophan removes any `x-user-claims` header sent by the client.
 
 ## Claims
 

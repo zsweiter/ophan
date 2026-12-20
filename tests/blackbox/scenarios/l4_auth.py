@@ -588,6 +588,65 @@ def test_rejected_refresh_is_401(upstream, oidc, spawn, tmp_path):
     assert api.count() == 0
 
 
+def test_refresh_without_inject_returns_tokens_the_way_they_came(upstream, oidc, start):
+    """Without `inject`, the access token read from `Authorization` comes back in X-Access-Token and
+    the refresh token in its own cookie, so the client follows a provider that rotates refresh
+    tokens; the upstream gets the new access token instead of the expired one."""
+    oidc.rotation_chain = True
+    api = upstream("api")
+    ophan = start(
+        policy_setup(
+            api,
+            oidc,
+            """client_id = "mobile-app"
+    refresh { sources { cookie { name = "op_refresh" } } }""",
+        )
+    )
+
+    def expired_request(refresh_token: str):
+        expired = oidc.token({**oidc.claims(), "exp": now() - 600})
+        return (
+            Request.get("/private/data")
+            .header("Authorization", f"Bearer {expired}")
+            .header("Cookie", f"op_refresh={refresh_token}")
+            .send(ophan.http)
+        )
+
+    refresh_token = VALID_REFRESH_TOKEN
+    for _ in range(3):
+        response = expired_request(refresh_token)
+        assert response.status == 200, response
+        issued = response.header("x-access-token")
+        assert issued and response.header("authorization") is None
+        assert api.last().header("Authorization") == f"Bearer {issued}"
+
+        cookie = next(v for k, v in response.headers if k.lower() == "set-cookie" and v.startswith("op_refresh="))
+        for attribute in ["Path=/", "Max-Age=86400", "SameSite=Strict", "Secure", "HttpOnly"]:
+            assert attribute in cookie, cookie
+        assert "Domain" not in cookie, cookie
+        refresh_token = cookie.split(";", 1)[0].removeprefix("op_refresh=")
+
+    assert [form["refresh_token"] for form in oidc.token_requests()] == [VALID_REFRESH_TOKEN, "refresh-1", "refresh-2"]
+
+    time.sleep(6)
+    assert expired_request(VALID_REFRESH_TOKEN).status == 401, "a refresh token that was rotated away is refused"
+
+
+def test_refresh_without_inject_needs_a_source_that_can_carry_it_back(upstream, oidc, spawn):
+    """A query parameter has no response counterpart: without `inject` the configuration does not load."""
+    api = upstream("api")
+    setup = policy_setup(
+        api,
+        oidc,
+        """client_id = "mobile-app"
+    sources { query { name = "access_token" } }
+    refresh { }""",
+    )
+    ophan = spawn(setup)
+    assert ophan.process.wait(15) != 0
+    assert "set inject.access_token" in ophan.stderr()
+
+
 def test_rotated_keys_are_fetched(env, oidc):
     """After the provider rotates its keys, a token with the new kid makes the gateway refetch them
     once the key set is older than the 30 s refetch cooldown."""

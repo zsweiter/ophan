@@ -32,6 +32,16 @@ const DPOP_HEADER: HeaderName = HeaderName::from_static("dpop");
 /// Header carrying the proof a client signed for the token endpoint, to refresh a DPoP session.
 pub const DEFAULT_DPOP_REFRESH_HEADER: HeaderName = HeaderName::from_static("dpop-refresh");
 
+/// Response header a refreshed access token goes back in when it came in `Authorization`,
+/// which is a request header only.
+pub const ACCESS_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-access-token");
+
+/// Response header a refreshed refresh token goes back in when it came in `Authorization`.
+pub const REFRESH_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-refresh-token");
+
+/// Least time between two warnings about a cookie the client sent more than once.
+const DUPLICATE_COOKIE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Total timeout for requests to identity providers.
 const IDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -84,6 +94,47 @@ impl TokenSource {
             prefix: prefix.map(str::to_owned),
         })
     }
+
+    /// Where a refreshed token goes back to the client when it came from this source: the
+    /// same cookie, the same header, or `instead_of_authorization` for `Authorization`.
+    /// `None` for a query parameter and a cookie with a prefix, which have no response
+    /// counterpart.
+    pub fn mirror(&self, instead_of_authorization: HeaderName) -> Option<TokenDestination> {
+        match self {
+            Self::Header { name, .. } if *name == header::AUTHORIZATION => {
+                Some(TokenDestination::Header { name: instead_of_authorization, prefix: None })
+            },
+            Self::Header { name, prefix } => Some(TokenDestination::Header { name: name.clone(), prefix: prefix.clone() }),
+            Self::Cookie { name, prefix: None } => Some(TokenDestination::cookie(name.clone())),
+            Self::Cookie { .. } | Self::QueryParam { .. } => None,
+        }
+    }
+
+    /// The prefix of this source when it is a header named `name`.
+    fn header_prefix(&self, name: &HeaderName) -> Option<&str> {
+        match self {
+            Self::Header { name: source, prefix } if source == name => prefix.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The prefix of this source when it is a cookie named `name`.
+    fn cookie_prefix(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Cookie { name: source, prefix } if source == name => prefix.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// How the source reads in configuration errors.
+    fn describe(&self) -> String {
+        match self {
+            Self::Header { name, .. } => format!("header '{name}'"),
+            Self::Cookie { name, prefix: Some(_) } => format!("cookie '{name}' with a prefix"),
+            Self::Cookie { name, .. } => format!("cookie '{name}'"),
+            Self::QueryParam { name, .. } => format!("query parameter '{name}'"),
+        }
+    }
 }
 
 impl Default for TokenSource {
@@ -93,14 +144,20 @@ impl Default for TokenSource {
 }
 
 /// Defines where refreshed tokens should be injected.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenDestination {
     Header {
         name: HeaderName,
+        /// Authentication scheme written before the token, separated by one space.
+        prefix: Option<String>,
     },
     Cookie {
         name: String,
+        /// Written right before the token.
+        prefix: Option<String>,
         path: String,
+        /// `Domain` attribute; `None` keeps the cookie on the host that answered.
+        domain: Option<String>,
         secure: bool,
         http_only: bool,
         same_site: cookies::SameSite,
@@ -108,16 +165,46 @@ pub enum TokenDestination {
 }
 
 impl TokenDestination {
-    /// A `Secure`, `HttpOnly`, `SameSite=Strict` cookie on path `/`.
+    /// A host-only `Secure`, `HttpOnly`, `SameSite=Strict` cookie on path `/`.
     pub fn cookie(name: impl Into<String>) -> Self {
         Self::Cookie {
             name: name.into(),
+            prefix: None,
             path: "/".into(),
+            domain: None,
             secure: true,
             http_only: true,
             same_site: cookies::SameSite::Strict,
         }
     }
+
+    /// A response header carrying the bare token.
+    pub fn header(name: HeaderName) -> Self {
+        Self::Header { name, prefix: None }
+    }
+
+    /// Takes the prefix of the source with the same kind and name, when it names none: what
+    /// goes back is read the same way on the next request.
+    fn inherit_prefix<'s>(&mut self, mut sources: impl Iterator<Item = &'s TokenSource>) {
+        match self {
+            Self::Header { name, prefix: prefix @ None } => {
+                *prefix = sources.find_map(|source| source.header_prefix(name)).map(str::to_owned);
+            },
+            Self::Cookie { name, prefix: prefix @ None, .. } => {
+                *prefix = sources.find_map(|source| source.cookie_prefix(name)).map(str::to_owned);
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Where a refreshed token is sent back to the client.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inject {
+    /// Back the way it came: the source it was read from (see [`TokenSource::mirror`]).
+    Mirror,
+    /// The configured destinations.
+    To(Box<[TokenDestination]>),
 }
 
 /// Successful authentication result.
@@ -148,10 +235,17 @@ pub struct AuthConfig {
     pub dpop_refresh_header: HeaderName,
 
     /// Where to inject a refreshed access token.
-    pub inject_access_token_into: Box<[TokenDestination]>,
+    pub inject_access_token_into: Inject,
 
     /// Where to inject a refreshed refresh token.
-    pub inject_refresh_token_into: Box<[TokenDestination]>,
+    pub inject_refresh_token_into: Inject,
+
+    /// Where each source of `sources` sends a refreshed access token back, by index: set by
+    /// [`Self::prepare`].
+    pub access_mirrors: Box<[Option<TokenDestination>]>,
+
+    /// Where the refresh source sends a refreshed refresh token back: set by [`Self::prepare`].
+    pub refresh_mirror: Option<TokenDestination>,
 
     /// Optional access token cookie lifetime override.
     pub token_ttl: Option<Duration>,
@@ -161,6 +255,192 @@ pub struct AuthConfig {
     pub refresh_token_ttl: Option<Duration>,
 
     pub skip_patterns: Option<PathMatcherSet>,
+}
+
+impl AuthConfig {
+    fn refresh_enabled(&self) -> bool {
+        self.client.oauth_client.as_ref().is_some_and(|c| c.refresh_flow_enabled)
+    }
+
+    /// Completes the configuration once its sources and `inject` are known: computes where
+    /// each source sends a refreshed token back, gives `inject` destinations the prefix of the
+    /// source with their name, and, with the refresh flow on, checks that every token that may
+    /// be refreshed has somewhere to go back to.
+    pub fn prepare(&mut self) -> Result<(), String> {
+        self.access_mirrors = self.sources.iter().map(|source| source.mirror(ACCESS_TOKEN_HEADER)).collect();
+        self.refresh_mirror = self.refresh_sources.as_ref().and_then(|source| source.mirror(REFRESH_TOKEN_HEADER));
+
+        if let Inject::To(destinations) = &mut self.inject_access_token_into {
+            for destination in destinations.iter_mut() {
+                destination.inherit_prefix(self.sources.iter());
+            }
+        }
+        if let Inject::To(destinations) = &mut self.inject_refresh_token_into {
+            for destination in destinations.iter_mut() {
+                destination.inherit_prefix(self.refresh_sources.iter());
+            }
+        }
+
+        if !self.refresh_enabled() {
+            return Ok(());
+        }
+
+        if self.inject_access_token_into == Inject::Mirror
+            && let Some(index) = self.access_mirrors.iter().position(Option::is_none)
+        {
+            return Err(format!(
+                "auth: refresh: the access token can come from the {}, which cannot carry a refreshed token back: set inject.access_token",
+                self.sources[index].describe()
+            ));
+        }
+
+        if self.inject_refresh_token_into == Inject::Mirror
+            && self.refresh_mirror.is_none()
+            && let Some(source) = &self.refresh_sources
+        {
+            return Err(format!(
+                "auth: refresh: the refresh token comes from the {}, which cannot carry a refreshed token back: set inject.refresh_token",
+                source.describe()
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Index of the source the access token of a refreshed request was read from, or the
+    /// first source when the request carried none.
+    fn access_index(refreshed: &RefreshedTokens) -> usize {
+        refreshed.access_source.unwrap_or(0)
+    }
+
+    fn access_destinations(&self, refreshed: &RefreshedTokens) -> &[TokenDestination] {
+        match &self.inject_access_token_into {
+            Inject::To(destinations) => destinations,
+            Inject::Mirror => self
+                .access_mirrors
+                .get(Self::access_index(refreshed))
+                .and_then(Option::as_ref)
+                .map_or(&[], std::slice::from_ref),
+        }
+    }
+
+    fn refresh_destinations(&self) -> &[TokenDestination] {
+        match &self.inject_refresh_token_into {
+            Inject::To(destinations) => destinations,
+            Inject::Mirror => self.refresh_mirror.as_slice(),
+        }
+    }
+
+    /// Puts the refreshed access token where the request carried the expired one, so the
+    /// upstream sees the token its claims come from. A DPoP request loses its access token and
+    /// proof instead: the client signed the proof for the expired token (`ath`), so the pair
+    /// cannot be passed on, and the upstream reads the claims from `X-User-Claims`.
+    pub fn forward_refreshed(&self, request: &mut RequestParts, refreshed: &RefreshedTokens) -> pingora::Result<()> {
+        let Some(source) = self.sources.get(Self::access_index(refreshed)) else {
+            return Ok(());
+        };
+
+        if refreshed.dpop {
+            match source {
+                TokenSource::Header { name, .. } => {
+                    request.remove_header(name);
+                },
+                TokenSource::Cookie { name, .. } => set_request_cookie(request, name, None)?,
+                TokenSource::QueryParam { .. } => {},
+            }
+            request.remove_header(&DPOP_HEADER);
+            if let Some(TokenSource::Header { name, .. }) = &self.dpop_source {
+                request.remove_header(name);
+            }
+            return Ok(());
+        }
+
+        match source {
+            TokenSource::Header { name, prefix } => {
+                if let Some(value) = scheme_header_value(prefix.as_deref(), &refreshed.access_token) {
+                    request.insert_header(name.clone(), value)?;
+                }
+            },
+            TokenSource::Cookie { name, prefix } => {
+                set_request_cookie(request, name, Some((prefix.as_deref(), &refreshed.access_token)))?
+            },
+            TokenSource::QueryParam { .. } => {},
+        }
+
+        Ok(())
+    }
+}
+
+/// `<scheme> <token>`, or the bare token without a scheme, built in one buffer. The scheme is
+/// trimmed, so `"Token"` and `"Token "` write the same value.
+fn scheme_header_value(scheme: Option<&str>, token: &str) -> Option<HeaderValue> {
+    let scheme = scheme.map(|s| s.trim_matches(AuthMiddleware::is_auth_whitespace)).filter(|s| !s.is_empty());
+    let Some(scheme) = scheme else {
+        return HeaderValue::from_str(token).ok();
+    };
+
+    let mut value = Vec::with_capacity(scheme.len() + 1 + token.len());
+    value.extend_from_slice(scheme.as_bytes());
+    value.push(b' ');
+    value.extend_from_slice(token.as_bytes());
+
+    HeaderValue::from_maybe_shared(bytes::Bytes::from(value)).ok()
+}
+
+/// `prefix` and `token` as one cookie value; borrows `token` when there is no prefix.
+fn prefixed<'a>(prefix: Option<&str>, token: &'a str) -> std::borrow::Cow<'a, str> {
+    match prefix {
+        Some(prefix) => {
+            let mut value = String::with_capacity(prefix.len() + token.len());
+            value.push_str(prefix);
+            value.push_str(token);
+            std::borrow::Cow::Owned(value)
+        },
+        None => std::borrow::Cow::Borrowed(token),
+    }
+}
+
+/// Rewrites the `Cookie` header of `request` into a single field without cookie `name`, then
+/// with `name=<prefix><token>` when `value` is given. The field is built in one buffer.
+fn set_request_cookie(request: &mut RequestParts, name: &str, value: Option<(Option<&str>, &str)>) -> pingora::Result<()> {
+    let capacity = request.headers.get_all(header::COOKIE).iter().map(|v| v.len() + 2).sum::<usize>()
+        + value.map_or(0, |(prefix, token)| name.len() + 1 + prefix.map_or(0, str::len) + token.len());
+    let mut field = Vec::with_capacity(capacity);
+
+    let kept = request
+        .headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| pair.split(|&b| b == b'=').next().is_none_or(|key| key.trim_ascii() != name.as_bytes()));
+    for pair in kept {
+        if !field.is_empty() {
+            field.extend_from_slice(b"; ");
+        }
+        field.extend_from_slice(pair);
+    }
+
+    if let Some((prefix, token)) = value {
+        if !field.is_empty() {
+            field.extend_from_slice(b"; ");
+        }
+        field.extend_from_slice(name.as_bytes());
+        field.push(b'=');
+        field.extend_from_slice(prefix.unwrap_or_default().as_bytes());
+        field.extend_from_slice(token.as_bytes());
+    }
+
+    request.remove_header(&header::COOKIE);
+    if field.is_empty() {
+        return Ok(());
+    }
+
+    match HeaderValue::from_maybe_shared(bytes::Bytes::from(field)) {
+        Ok(value) => request.insert_header(header::COOKIE, value),
+        Err(_) => Ok(()),
+    }
 }
 
 pub struct AuthMiddleware {
@@ -233,13 +513,13 @@ impl AuthMiddleware {
         };
 
         let access_token_ttl = config.token_ttl.or(refreshed.expires_in);
-        for target in config.inject_access_token_into.iter() {
+        for target in config.access_destinations(refreshed) {
             inject_token(res, target, &refreshed.access_token, access_token_ttl);
         }
 
         if let Some(refresh_token) = refreshed.refresh_token.as_deref() {
             let refresh_token_ttl = refreshed.refresh_expires_in.or(config.refresh_token_ttl);
-            for target in config.inject_refresh_token_into.iter() {
+            for target in config.refresh_destinations() {
                 inject_token(res, target, refresh_token, refresh_token_ttl);
             }
         }
@@ -256,7 +536,7 @@ impl AuthMiddleware {
 
         let Some(access_token) = tokens.access_token else {
             return match tokens.refresh_token {
-                Some(refresh) => self.refresh_session(config, refresh, principal).await,
+                Some(refresh) => self.refresh_session(config, &tokens, refresh, principal).await,
                 None => Err(Refusal::auth(config, &tokens, &ophan_auth::Error::MissingToken, None)),
             };
         };
@@ -274,7 +554,7 @@ impl AuthMiddleware {
                 Some(refresh) if tokens.access_token_type == TokenType::DPoP => {
                     self.refresh_dpop_session(request, scheme, config, &tokens, refresh, err, principal).await
                 },
-                Some(refresh) => self.refresh_session(config, refresh, principal).await,
+                Some(refresh) => self.refresh_session(config, &tokens, refresh, principal).await,
                 None => Err(Refusal::auth(config, &tokens, &err, None)),
             },
 
@@ -297,11 +577,12 @@ impl AuthMiddleware {
     async fn refresh_session(
         &self,
         config: &AuthConfig,
+        tokens: &RequestTokens<'_>,
         refresh_token: &str,
         principal: Option<IpAddr>,
     ) -> Result<Authentication, Refusal> {
         match self.auth_service.refresh_session_for(&config.client, refresh_token, principal).await {
-            Ok(refreshed) => Ok(Self::refreshed(refreshed)),
+            Ok(refreshed) => Ok(Self::refreshed(refreshed, tokens.access_source, false)),
             Err(err) => Err(Refusal::refresh(err)),
         }
     }
@@ -340,7 +621,7 @@ impl AuthMiddleware {
         };
 
         match self.auth_service.refresh_dpop_session_for(&config.client, refresh, principal).await {
-            Ok(refreshed) => Ok(Self::refreshed(refreshed)),
+            Ok(refreshed) => Ok(Self::refreshed(refreshed, tokens.access_source, true)),
             Err(err) if err.dpop_nonce().is_some() || err.is_provider_proof_rejection() => {
                 Err(Refusal::auth(config, tokens, &err, Some(&token_endpoint)))
             },
@@ -349,7 +630,7 @@ impl AuthMiddleware {
         }
     }
 
-    fn refreshed(refreshed: ophan_auth::Refreshed<'static, Claims>) -> Authentication {
+    fn refreshed(refreshed: ophan_auth::Refreshed<'static, Claims>, access_source: Option<usize>, dpop: bool) -> Authentication {
         let lifetime = |seconds: u64| (seconds > 0).then(|| Duration::from_secs(seconds));
 
         Authentication {
@@ -359,12 +640,14 @@ impl AuthMiddleware {
                 refresh_token: refreshed.response.refresh_token.map(|a| a.into_owned()),
                 expires_in: lifetime(refreshed.response.expires_in),
                 refresh_expires_in: refreshed.response.refresh_expires_in.and_then(lifetime),
+                access_source,
+                dpop,
             }),
         }
     }
 
     fn extract_request_tokens<'a>(headers: &'a HeaderMap, uri: &'a Uri, config: &AuthConfig) -> RequestTokens<'a> {
-        let (access_token, scheme) = Self::match_source_scheme(headers, uri, &config.sources);
+        let (access_source, access_token, scheme) = Self::match_source_scheme(headers, uri, &config.sources);
 
         let mut refresh_token = None;
         if config.client.oauth_client.as_ref().is_some_and(|c| c.refresh_flow_enabled)
@@ -391,6 +674,7 @@ impl AuthMiddleware {
 
         RequestTokens {
             access_token,
+            access_source,
             access_token_type,
             refresh_token,
             dpop_proof,
@@ -405,18 +689,18 @@ impl AuthMiddleware {
     /// Match a token source and also detect the token type from the Authorization header scheme.
     /// RFC 6750 §2.1: "Bearer" / RFC 9449 §4.1: "DPoP"
     fn match_source_with_type<'a>(headers: &'a HeaderMap, uri: &'a Uri, sources: &[TokenSource]) -> (Option<&'a str>, TokenType) {
-        let (token, scheme) = Self::match_source_scheme(headers, uri, sources);
+        let (_, token, scheme) = Self::match_source_scheme(headers, uri, sources);
         (token, scheme.unwrap_or(TokenType::Bearer))
     }
 
-    /// Match a token source, with the token type its scheme names: `None` when the source
-    /// carries no `Bearer` or `DPoP` scheme.
+    /// Match a token source, with the index of the source and the token type its scheme names:
+    /// `None` when the source carries no `Bearer` or `DPoP` scheme.
     fn match_source_scheme<'a>(
         headers: &'a HeaderMap,
         uri: &'a Uri,
         sources: &[TokenSource],
-    ) -> (Option<&'a str>, Option<TokenType>) {
-        for source in sources {
+    ) -> (Option<usize>, Option<&'a str>, Option<TokenType>) {
+        for (index, source) in sources.iter().enumerate() {
             let (token, token_type) = match source {
                 TokenSource::Header { name, prefix } => match headers.get(name).and_then(|v| v.to_str().ok()) {
                     Some(value) => Self::match_header_value(name, value, prefix.as_deref()),
@@ -440,17 +724,19 @@ impl AuthMiddleware {
             };
 
             if let Some(token) = token.filter(|token| !token.is_empty()) {
-                return (Some(token), token_type);
+                return (Some(index), Some(token), token_type);
             }
         }
 
-        (None, None)
+        (None, None, None)
     }
 }
 
 /// Tokens extracted from the incoming request.
 pub struct RequestTokens<'a> {
     pub access_token: Option<&'a str>,
+    /// Index in [`AuthConfig::sources`] of the source the access token was read from.
+    pub access_source: Option<usize>,
     pub access_token_type: TokenType,
     pub refresh_token: Option<&'a str>,
     pub dpop_proof: Option<&'a str>,
@@ -554,16 +840,27 @@ impl AuthMiddleware {
 
     /// Finds cookie `name` across all `Cookie` header fields (HTTP/2 may send
     /// one field per cookie), removing optional surrounding double quotes.
+    ///
+    /// A browser sends a name twice when two cookies with that name differ in `Domain` or
+    /// `Path`, typically one set by the login backend and one by the gateway. The first one is
+    /// used, which may be the stale one, so the duplicate is logged.
     fn find_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-        headers
+        let mut values = headers
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(';'))
-            .find_map(|pair| {
+            .filter_map(|pair| {
                 let (key, value) = pair.split_once('=')?;
                 (key.trim() == name).then(|| Self::unquote(value.trim()))
-            })
+            });
+
+        let first = values.next()?;
+        if values.next().is_some() {
+            warn_duplicate_cookie(name);
+        }
+
+        Some(first)
     }
 
     #[inline]
@@ -600,6 +897,29 @@ fn strip_prefix<'a>(value: &'a str, prefix: Option<&str>) -> Option<&'a str> {
     }
 }
 
+/// Logs a cookie sent twice, at most once per [`DUPLICATE_COOKIE_WARNING_INTERVAL`]: a client
+/// cannot flood the log with it.
+fn warn_duplicate_cookie(name: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+
+    if now.saturating_sub(last) >= DUPLICATE_COOKIE_WARNING_INTERVAL.as_secs()
+        && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::warn!(
+            cookie = name,
+            "auth: the client sent cookie '{name}' more than once, and the first one is used: \
+             the cookies differ in Domain or Path; set them with the same attributes as inject"
+        );
+    }
+}
+
 /// Convert an authentication error into a GatewayError with appropriate status code
 /// and explanation message. Used to deduplicate error handling in authenticate_request.
 #[inline]
@@ -610,15 +930,18 @@ fn auth_error_to_gateway(err: &ophan_auth::Error) -> GatewayError {
 
 fn inject_token(res: &mut ResponseParts, target: &TokenDestination, token: &str, expires_in: Option<Duration>) {
     match target {
-        TokenDestination::Header { name } => {
-            if let Ok(value) = HeaderValue::from_str(token) {
+        TokenDestination::Header { name, prefix } => {
+            if let Some(value) = scheme_header_value(prefix.as_deref(), token) {
                 let _ = res.insert_header(name, value);
             }
         },
 
-        TokenDestination::Cookie { name, path, secure, http_only, same_site } => {
-            let mut cookie = Cookie::new(name.as_str(), token);
+        TokenDestination::Cookie { name, prefix, path, domain, secure, http_only, same_site } => {
+            let mut cookie = Cookie::new(name.as_str(), prefixed(prefix.as_deref(), token));
             cookie.set_path(path);
+            if let Some(domain) = domain {
+                cookie.set_domain(domain.as_str());
+            }
             cookie.set_secure(*secure);
             cookie.set_http_only(*http_only);
             cookie.set_same_site(*same_site);
@@ -663,8 +986,10 @@ mod tests {
             refresh_sources: Some(TokenSource::refresh()),
             dpop_source: None,
             dpop_refresh_header: DEFAULT_DPOP_REFRESH_HEADER,
-            inject_access_token_into: Box::new([TokenDestination::cookie("access")]),
-            inject_refresh_token_into: Box::new([TokenDestination::cookie("refresh")]),
+            inject_access_token_into: Inject::To(Box::new([TokenDestination::cookie("access")])),
+            inject_refresh_token_into: Inject::To(Box::new([TokenDestination::cookie("refresh")])),
+            access_mirrors: Box::new([]),
+            refresh_mirror: None,
             token_ttl: None,
             refresh_token_ttl: None,
             skip_patterns: None,
@@ -975,6 +1300,8 @@ mod tests {
             refresh_token: Some("new-refresh".into()),
             expires_in: Some(Duration::from_secs(300)),
             refresh_expires_in,
+            access_source: Some(0),
+            dpop: false,
         };
         let middleware = AuthMiddleware::new();
 
@@ -1003,6 +1330,171 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("refresh=new-refresh") && c.contains("Max-Age=604800"))
         );
+    }
+
+    fn refreshed_tokens(access_source: Option<usize>, dpop: bool) -> RefreshedTokens {
+        RefreshedTokens {
+            access_token: "new-access".into(),
+            refresh_token: Some("new-refresh".into()),
+            expires_in: None,
+            refresh_expires_in: None,
+            access_source,
+            dpop,
+        }
+    }
+
+    fn mirroring(sources: Box<[TokenSource]>, refresh: TokenSource) -> AuthConfig {
+        let mut config = AuthConfig {
+            sources,
+            refresh_sources: Some(refresh),
+            inject_access_token_into: Inject::Mirror,
+            inject_refresh_token_into: Inject::Mirror,
+            ..auth_config()
+        };
+        config.prepare().unwrap();
+        config
+    }
+
+    fn response_with(config: &AuthConfig, refreshed: RefreshedTokens) -> ResponseParts {
+        let mut response = ResponseParts::build(StatusCode::OK, None).unwrap();
+        AuthMiddleware::new().prepare_response(&mut response, config, &AuthContext::new(claims(), Some(refreshed)));
+        response
+    }
+
+    #[test]
+    fn refreshed_tokens_go_back_the_way_they_came() {
+        let cookies = mirroring(
+            Box::new([TokenSource::Cookie { name: "op_token".into(), prefix: None }]),
+            TokenSource::Cookie { name: "op_refresh".into(), prefix: None },
+        );
+        let set = set_cookies(&response_with(&cookies, refreshed_tokens(Some(0), false)));
+        assert!(
+            set.iter()
+                .any(|c| c.starts_with("op_token=new-access") && c.contains("HttpOnly") && !c.contains("Domain"))
+        );
+        assert!(set.iter().any(|c| c.starts_with("op_refresh=new-refresh")));
+
+        let headers = mirroring(TokenSource::defaults(), TokenSource::header("X-Refresh-Token", None).unwrap());
+        let response = response_with(&headers, refreshed_tokens(Some(1), true));
+        assert_eq!(response.headers.get(ACCESS_TOKEN_HEADER).unwrap(), "new-access");
+        assert_eq!(response.headers.get("x-refresh-token").unwrap(), "new-refresh");
+        assert!(response.headers.get(header::AUTHORIZATION).is_none());
+        assert!(set_cookies(&response).is_empty());
+
+        let prefixed = mirroring(
+            Box::new([TokenSource::header("X-Api-Token", Some("Token ")).unwrap()]),
+            TokenSource::refresh(),
+        );
+        let response = response_with(&prefixed, refreshed_tokens(None, false));
+        assert_eq!(response.headers.get("x-api-token").unwrap(), "Token new-access");
+    }
+
+    #[test]
+    fn a_header_scheme_is_written_with_one_space() {
+        for scheme in ["Token", "Token ", "  Token\t"] {
+            let config = mirroring(
+                Box::new([TokenSource::header("X-Api-Token", Some(scheme)).unwrap()]),
+                TokenSource::refresh(),
+            );
+            let response = response_with(&config, refreshed_tokens(Some(0), false));
+            assert_eq!(response.headers.get("x-api-token").unwrap(), "Token new-access", "{scheme:?}");
+
+            let mut request = upstream_request(&[("x-api-token", "Token expired")]);
+            config.forward_refreshed(&mut request, &refreshed_tokens(Some(0), false)).unwrap();
+            assert_eq!(request.headers.get("x-api-token").unwrap(), "Token new-access", "{scheme:?}");
+        }
+    }
+
+    #[test]
+    fn inject_takes_the_prefix_of_the_source_with_its_name() {
+        let mut config = AuthConfig {
+            sources: Box::new([TokenSource::Cookie { name: "op".into(), prefix: Some("tk_".into()) }]),
+            inject_access_token_into: Inject::To(Box::new([TokenDestination::cookie("op"), TokenDestination::cookie("other")])),
+            ..auth_config()
+        };
+        config.prepare().unwrap();
+
+        let set = set_cookies(&response_with(&config, refreshed_tokens(Some(0), false)));
+        assert!(set.iter().any(|c| c.starts_with("op=tk_new-access;")), "{set:?}");
+        assert!(set.iter().any(|c| c.starts_with("other=new-access;")), "{set:?}");
+
+        let mut request = upstream_request(&[("cookie", "op=tk_expired; theme=dark")]);
+        config.forward_refreshed(&mut request, &refreshed_tokens(Some(0), false)).unwrap();
+        assert_eq!(request.headers.get(header::COOKIE).unwrap(), "theme=dark; op=tk_new-access");
+    }
+
+    #[test]
+    fn mixed_sources_mirror_the_one_the_request_used() {
+        let config = mirroring(
+            Box::new([TokenSource::Cookie { name: "op_token".into(), prefix: None }, TokenSource::bearer()]),
+            TokenSource::refresh(),
+        );
+
+        let response = response_with(&config, refreshed_tokens(Some(1), false));
+        assert_eq!(response.headers.get(ACCESS_TOKEN_HEADER).unwrap(), "new-access");
+        assert!(!set_cookies(&response).iter().any(|c| c.starts_with("op_token=")));
+    }
+
+    #[test]
+    fn inject_cookie_carries_its_domain() {
+        let mut response = ResponseParts::build(StatusCode::OK, None).unwrap();
+        let mut shared = TokenDestination::cookie("op");
+        if let TokenDestination::Cookie { domain, .. } = &mut shared {
+            *domain = Some("example.com".into());
+        }
+        inject_token(&mut response, &shared, "token", None);
+
+        assert!(set_cookies(&response)[0].contains("Domain=example.com"));
+    }
+
+    fn upstream_request(headers: &[(&'static str, &'static str)]) -> RequestParts {
+        let mut request = RequestParts::build("GET", b"/orders", None).unwrap();
+        for (name, value) in headers {
+            request.append_header(*name, *value).unwrap();
+        }
+        request
+    }
+
+    #[test]
+    fn upstream_gets_the_refreshed_bearer_token() {
+        let config = mirroring(TokenSource::defaults(), TokenSource::refresh());
+        let mut request = upstream_request(&[("authorization", "Bearer expired"), ("cookie", "refresh_token=old")]);
+        config.forward_refreshed(&mut request, &refreshed_tokens(Some(0), false)).unwrap();
+        assert_eq!(request.headers.get(header::AUTHORIZATION).unwrap(), "Bearer new-access");
+
+        let config = mirroring(
+            Box::new([TokenSource::Cookie { name: "op_token".into(), prefix: None }]),
+            TokenSource::refresh(),
+        );
+        let mut request = upstream_request(&[("cookie", "theme=dark; op_token=expired"), ("cookie", "refresh_token=old")]);
+        config.forward_refreshed(&mut request, &refreshed_tokens(Some(0), false)).unwrap();
+        assert_eq!(
+            request.headers.get(header::COOKIE).unwrap(),
+            "theme=dark; refresh_token=old; op_token=new-access"
+        );
+        assert_eq!(request.headers.get_all(header::COOKIE).iter().count(), 1);
+    }
+
+    #[test]
+    fn upstream_gets_no_dpop_pair_after_a_dpop_refresh() {
+        let config = mirroring(TokenSource::defaults(), TokenSource::refresh());
+        let mut request = upstream_request(&[("authorization", "DPoP expired"), ("dpop", "proof"), ("accept", "*/*")]);
+        config.forward_refreshed(&mut request, &refreshed_tokens(Some(1), true)).unwrap();
+
+        assert!(request.headers.get(header::AUTHORIZATION).is_none());
+        assert!(request.headers.get("dpop").is_none());
+        assert_eq!(request.headers.get(header::ACCEPT).unwrap(), "*/*");
+    }
+
+    #[test]
+    fn a_duplicated_cookie_reads_the_first_value() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, HeaderValue::from_static("op_refresh=rotated; theme=dark"));
+        headers.append(header::COOKIE, HeaderValue::from_static("op_refresh=stale"));
+
+        assert_eq!(AuthMiddleware::find_cookie(&headers, "op_refresh"), Some("rotated"));
+        assert_eq!(AuthMiddleware::find_cookie(&headers, "theme"), Some("dark"));
+        assert_eq!(AuthMiddleware::find_cookie(&headers, "missing"), None);
     }
 
     #[test]

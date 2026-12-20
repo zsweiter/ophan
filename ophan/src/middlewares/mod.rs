@@ -201,6 +201,10 @@ impl Pipeline {
 
         if let Some(auth_config) = route.auth_policy.as_deref() {
             upstream_request.remove_header(&auth_config.dpop_refresh_header);
+
+            if let Some(refreshed) = ctx.auth.as_ref().and_then(|auth| auth.refresh.as_ref()) {
+                auth_config.forward_refreshed(upstream_request, refreshed)?;
+            }
         }
 
         if let Some(auth) = ctx.auth.as_ref() {

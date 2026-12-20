@@ -72,7 +72,8 @@ policy auth "default" {
             }
         }
         # where the refreshed tokens go in the response: cookies for browsers, headers for mobile apps
-        # cookie defaults: path = "/", secure = true, http_only = true, same_site = "Strict"
+        # optional: without it, each token goes back the way it came
+        # cookie defaults: path = "/", no domain, secure = true, http_only = true, same_site = "Strict"
         inject {
             access_token {
                 header { name = "X-Access-Token" }

@@ -228,11 +228,11 @@ key           = env("JWT_SECRET_KEY", base64)           # optional format
 reload. An empty secret, a value that must be text and does not decode to UTF-8, an unknown
 format, a missing variable and an unreadable file are errors.
 
-| Field                                              | Default format |
-| -------------------------------------------------- | -------------- |
-| auth `client_secret` (policy, `extends`, inline)   | `utf8`         |
-| auth `mode "static" { key }`                       | `base64`       |
-| `trusted_proxies { require_header { value } }`     | `utf8`         |
+| Field                                            | Default format |
+| ------------------------------------------------ | -------------- |
+| auth `client_secret` (policy, `extends`, inline) | `utf8`         |
+| auth `mode "static" { key }`                     | `base64`       |
+| `trusted_proxies { require_header { value } }`   | `utf8`         |
 
 ---
 
@@ -321,13 +321,13 @@ Defines backend server clusters.
 
 ### Properties
 
-| Property       | Type                                | Required | Description              |
-| -------------- | ----------------------------------- | -------- | ------------------------ |
-| `load_balance` | `String`                            | No       | Load balancing strategy: `round_robin`, `weighted_round_robin`, `ip_hash`, `least_connections` |
-| `servers`      | `String \| Object \| Array<Object>` | One of   | Backend targets          |
-| `discovery`    | `Block`                             | One of   | DNS service discovery    |
-| `health_check` | `Block`                             | No       | Active health monitoring: `health_check { ... }` |
-| `circuit_breaker` | `Block`                          | No       | Ejection of failing servers |
+| Property          | Type                                | Required | Description                                                                                    |
+| ----------------- | ----------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `load_balance`    | `String`                            | No       | Load balancing strategy: `round_robin`, `weighted_round_robin`, `ip_hash`, `least_connections` |
+| `servers`         | `String \| Object \| Array<Object>` | One of   | Backend targets                                                                                |
+| `discovery`       | `Block`                             | One of   | DNS service discovery                                                                          |
+| `health_check`    | `Block`                             | No       | Active health monitoring: `health_check { ... }`                                               |
+| `circuit_breaker` | `Block`                             | No       | Ejection of failing servers                                                                    |
 
 An upstream needs either a static server list or a `discovery` block, not both.
 
@@ -346,14 +346,14 @@ circuit_breaker {
 }
 ```
 
-| Property               | Type        | Default           | Description                                         |
-| ---------------------- | ----------- | ----------------- | --------------------------------------------------- |
-| `consecutive_failures` | `Integer`   | `5`               | Failures in a row that eject a server               |
-| `failure_statuses`     | `[Integer]` | `[502, 503, 504]` | 4xx/5xx upstream statuses counted as failures       |
-| `ejection_time`        | `Duration`  | `30s`             | First ejection, doubled on each new ejection        |
-| `max_ejection_time`    | `Duration`  | `5m`              | Longest ejection                                    |
-| `max_ejection_percent` | `Integer`   | `50`              | Most servers ejected at once, `0` to `100`          |
-| `max_requests`         | `Integer`   | —                 | Requests in flight per server                       |
+| Property               | Type        | Default           | Description                                   |
+| ---------------------- | ----------- | ----------------- | --------------------------------------------- |
+| `consecutive_failures` | `Integer`   | `5`               | Failures in a row that eject a server         |
+| `failure_statuses`     | `[Integer]` | `[502, 503, 504]` | 4xx/5xx upstream statuses counted as failures |
+| `ejection_time`        | `Duration`  | `30s`             | First ejection, doubled on each new ejection  |
+| `max_ejection_time`    | `Duration`  | `5m`              | Longest ejection                              |
+| `max_ejection_percent` | `Integer`   | `50`              | Most servers ejected at once, `0` to `100`    |
+| `max_requests`         | `Integer`   | —                 | Requests in flight per server                 |
 
 ---
 
@@ -367,11 +367,11 @@ discovery {
 }
 ```
 
-| Property           | Type       | Required | Description                                          |
-| ------------------ | ---------- | -------- | ---------------------------------------------------- |
+| Property           | Type       | Required | Description                                                  |
+| ------------------ | ---------- | -------- | ------------------------------------------------------------ |
 | `driver`           | `String`   | Yes      | `"dns"`; `"kubernetes"` and `"consul"` are not supported yet |
-| `dns`              | `String`   | Yes      | `name:port`, resolved to every A/AAAA record         |
-| `refresh_interval` | `Duration` | No       | Default `10s`, minimum `1s`                          |
+| `dns`              | `String`   | Yes      | `name:port`, resolved to every A/AAAA record                 |
+| `refresh_interval` | `Duration` | No       | Default `10s`, minimum `1s`                                  |
 
 ---
 
@@ -475,13 +475,13 @@ Defines request routing behavior.
 
 ### Properties
 
-| Property  | Type                 | Required | Description          |
-| --------- | -------------------- | -------- | -------------------- |
-| `hosts`   | `Array<String>`      | No       | Hosts served: names, `*.suffix` wildcards, IP addresses or `"*"` for any host. Unset: `localhost`, `*.localhost`, `127.0.0.1` and `::1` only |
-| `methods` | `Array<String>`      | No       | Allowed HTTP methods |
-| `rewrite` | `Block`              | No       | URL rewrite rules (`strip_prefix`, `strip_suffix`, `replace`, `path`, `trailing_slash`), see Rewriting |
-| `headers` | `Block`              | No       | Header rules per stage: `request_ingress`, `request_upstream`, `response_origin`, `response_egress` |
-| `backend` | `BackendTarget`      | Yes      | Route destination    |
+| Property  | Type            | Required | Description                                                                                                                                  |
+| --------- | --------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hosts`   | `Array<String>` | No       | Hosts served: names, `*.suffix` wildcards, IP addresses or `"*"` for any host. Unset: `localhost`, `*.localhost`, `127.0.0.1` and `::1` only |
+| `methods` | `Array<String>` | No       | Allowed HTTP methods                                                                                                                         |
+| `rewrite` | `Block`         | No       | URL rewrite rules (`strip_prefix`, `strip_suffix`, `replace`, `path`, `trailing_slash`), see Rewriting                                       |
+| `headers` | `Block`         | No       | Header rules per stage: `request_ingress`, `request_upstream`, `response_origin`, `response_egress`                                          |
+| `backend` | `BackendTarget` | Yes      | Route destination                                                                                                                            |
 
 ---
 
@@ -508,18 +508,18 @@ headers {
 }
 ```
 
-| Stage              | Applies to                                                                    | Operations                |
-| ------------------ | ----------------------------------------------------------------------------- | ------------------------- |
-| `request_ingress`  | The request as received, before the policies; the changes reach the upstream  | `remove`, `set`           |
-| `request_upstream` | The request sent to the upstream, after the policies; values may use `{param}` | `remove`, `set`, `append` |
-| `response_origin`  | The upstream response, before the gateway adds its own headers                | `remove`, `set`           |
+| Stage              | Applies to                                                                                     | Operations                |
+| ------------------ | ---------------------------------------------------------------------------------------------- | ------------------------- |
+| `request_ingress`  | The request as received, before the policies; the changes reach the upstream                   | `remove`, `set`           |
+| `request_upstream` | The request sent to the upstream, after the policies; values may use `{param}`                 | `remove`, `set`, `append` |
+| `response_origin`  | The upstream response, before the gateway adds its own headers                                 | `remove`, `set`           |
 | `response_egress`  | Every response to the client, including the gateway's own (`401`, `429`, errors), applied last | `remove`, `set`, `append` |
 
-| Operation | Type                    | Effect                                            |
-| --------- | ----------------------- | ------------------------------------------------- |
-| `remove`  | `Array<String>`         | Removes every value of the header                 |
-| `set`     | `Object<String,String>` | Replaces every value of the header with this one  |
-| `append`  | `Object<String,String>` | Adds a value, keeping the values already there    |
+| Operation | Type                    | Effect                                           |
+| --------- | ----------------------- | ------------------------------------------------ |
+| `remove`  | `Array<String>`         | Removes every value of the header                |
+| `set`     | `Object<String,String>` | Replaces every value of the header with this one |
+| `append`  | `Object<String,String>` | Adds a value, keeping the values already there   |
 
 Within a stage they apply in that order: `remove`, then `set`, then `append`. Each stage may
 appear once. The following are configuration errors:
@@ -576,11 +576,11 @@ Transforms the route into a local static file server.
 
 ### Properties
 
-| Property   | Type            | Description              |
-| ---------- | --------------- | ------------------------ |
-| `root`     | `String`        | Public root directory    |
-| `listing`  | `Boolean`       | Enable directory listing |
-| `dotfiles` | `Boolean`       | Allow hidden files       |
+| Property   | Type      | Description              |
+| ---------- | --------- | ------------------------ |
+| `root`     | `String`  | Public root directory    |
+| `listing`  | `Boolean` | Enable directory listing |
+| `dotfiles` | `Boolean` | Allow hidden files       |
 
 ---
 
@@ -655,17 +655,17 @@ JWT and identity validation.
 
 ## Schema
 
-| Property        | Type                    | Required |
-| --------------- | ----------------------- | -------- |
-| `issuer`        | `String`                | Yes      |
-| `audiences`     | `Array<String>`         | Yes      |
-| `mode`          | `Block`                 | No (`oidc`) |
-| `client_id`     | `String`                | With `refresh` |
-| `client_secret` | `Secret` (see 2.6)      | No       |
-| `dpop_proof`    | `String`                | No       |
-| `sources`       | `Block`                 | No       |
-| `refresh`       | `Block`                 | No       |
-| `exclude_paths` | `Array<String>`         | No       |
+| Property        | Type               | Required       |
+| --------------- | ------------------ | -------------- |
+| `issuer`        | `String`           | Yes            |
+| `audiences`     | `Array<String>`    | Yes            |
+| `mode`          | `Block`            | No (`oidc`)    |
+| `client_id`     | `String`           | With `refresh` |
+| `client_secret` | `Secret` (see 2.6) | No             |
+| `dpop_proof`    | `String`           | No             |
+| `sources`       | `Block`            | No             |
+| `refresh`       | `Block`            | No             |
+| `exclude_paths` | `Array<String>`    | No             |
 
 A token is accepted when its `aud` contains at least one of `audiences`. The single-valued
 `audience = "api"` is deprecated: it is still read, as `audiences = ["api"]`, with a warning.
@@ -676,11 +676,11 @@ A token is accepted when its `aud` contains at least one of `audiences`. The sin
 
 `mode "<name>" { ... }`. Without it, the policy uses `oidc`.
 
-| Mode     | Required     | Optional               |
-| -------- | ------------ | ---------------------- |
-| `oidc`   | —            | `discovery_url`, `ttl` |
-| `jwks`   | `algorithms` | `uri`, `ttl`           |
-| `static` | `key` (`Secret`, base64 by default), `alg` | — |
+| Mode     | Required                                   | Optional               |
+| -------- | ------------------------------------------ | ---------------------- |
+| `oidc`   | —                                          | `discovery_url`, `ttl` |
+| `jwks`   | `algorithms`                               | `uri`, `ttl`           |
+| `static` | `key` (`Secret`, base64 by default), `alg` | —                      |
 
 ```hcl
 mode "jwks" {
@@ -692,13 +692,19 @@ mode "jwks" {
 
 ## refresh Block
 
-| Property   | Type      | Default |
-| ---------- | --------- | ------- |
-| `enabled`  | `Boolean` | `true`  |
-| `endpoint` | `String`  | `token_endpoint` from the discovery document |
-| `dpop_header` | `String` | `DPoP-Refresh`: carries the proof for the token endpoint when a DPoP session is refreshed |
-| `sources`  | `Block`   | —       |
-| `inject`   | `Block`   | —       |
+| Property      | Type      | Default                                                                                                                                                    |
+| ------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`     | `Boolean` | `true`                                                                                                                                                     |
+| `endpoint`    | `String`  | `token_endpoint` from the discovery document                                                                                                               |
+| `dpop_header` | `String`  | `DPoP-Refresh`: carries the proof for the token endpoint when a DPoP session is refreshed                                                                  |
+| `sources`     | `Block`   | the cookie `refresh_token`                                                                                                                                 |
+| `inject`      | `Block`   | each token goes back the way it came: the same cookie or header, `X-Access-Token` / `X-Refresh-Token` for `Authorization`; a `query` source needs `inject` |
+
+`inject` headers take `name` and `prefix` (an authentication scheme, written as
+`<prefix> <token>`). `inject` cookies take `name`, `prefix` (written right before the token),
+`path` (`"/"`), `domain` (none: host-only), `secure` (`true`), `http_only` (`true`) and
+`same_site` (`"Strict"`). Without `prefix`, a destination takes the prefix of the source with
+the same name.
 
 ---
 
@@ -851,25 +857,25 @@ master "ophan-01" {
 }
 ```
 
-| Entry      | Type       | Description                                                       |
-| ---------- | ---------- | ----------------------------------------------------------------- |
-| `workers`  | `String \| Integer` | `"auto"` or a worker thread count                         |
-| `includes` | `String`   | Glob of gateway files                                             |
-| `user`     | `String`   | Optional; only used by pingora daemon mode                        |
-| `pid`      | `String`   | Optional; ignored with a warning without the `upgrade` feature    |
-| `max_open_files` | `Integer` | Optional; soft limit of open files at startup, at least 64. Default: the hard limit |
-| `logging`      | `Block`    | Process log and access log                                        |
-| `admin`    | `Block`    | Prometheus metrics and health probes; `listen` is required        |
-| `shutdown` | `Block`    | Drain delay and in-flight timeout after `SIGTERM`                 |
-| `reload`   | `Block`    | Watch the configuration files and reload on change                |
-| `tracing`  | `Block`    | W3C / B3 propagation; `otlp` requires `"w3c"` in `propagate`      |
+| Entry            | Type                | Description                                                                         |
+| ---------------- | ------------------- | ----------------------------------------------------------------------------------- |
+| `workers`        | `String \| Integer` | `"auto"` or a worker thread count                                                   |
+| `includes`       | `String`            | Glob of gateway files                                                               |
+| `user`           | `String`            | Optional; only used by pingora daemon mode                                          |
+| `pid`            | `String`            | Optional; ignored with a warning without the `upgrade` feature                      |
+| `max_open_files` | `Integer`           | Optional; soft limit of open files at startup, at least 64. Default: the hard limit |
+| `logging`        | `Block`             | Process log and access log                                                          |
+| `admin`          | `Block`             | Prometheus metrics and health probes; `listen` is required                          |
+| `shutdown`       | `Block`             | Drain delay and in-flight timeout after `SIGTERM`                                   |
+| `reload`         | `Block`             | Watch the configuration files and reload on change                                  |
+| `tracing`        | `Block`             | W3C / B3 propagation; `otlp` requires `"w3c"` in `propagate`                        |
 
 Removed entries are parse errors:
 
-| Removed                        | Replacement                                 |
-| ------------------------------ | ------------------------------------------- |
-| `error_log = "/path"`          | `logging { output = "/path" }`                  |
-| `metrics { listen  path }`     | `admin { listen  metrics = "/path" }`       |
+| Removed                    | Replacement                           |
+| -------------------------- | ------------------------------------- |
+| `error_log = "/path"`      | `logging { output = "/path" }`        |
+| `metrics { listen  path }` | `admin { listen  metrics = "/path" }` |
 
 ---
 

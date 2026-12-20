@@ -55,6 +55,10 @@ class Oidc:
     is checked as an RFC 9449 authorization server does (`typ`, signature, `htm`, `htu`, unused
     `jti`, and `nonce` when `dpop_nonce` is set) and gets a DPoP token bound to the proof's key,
     which must be the key of `dpop_bound_key` when it is set.
+
+    With `rotation_chain`, every refresh token it issued is also accepted, each one once, as a
+    provider that rotates refresh tokens does: a token used twice is a reuse, and the answer
+    is `400 invalid_grant`.
     """
 
     def __init__(self, minimal: bool = False) -> None:
@@ -64,6 +68,9 @@ class Oidc:
         self.dpop_nonce: str | None = None
         self.dpop_bound_key: str | None = None
         self._dpop_jtis: set[str] = set()
+        self.rotation_chain = False
+        self._live_refresh_tokens = {VALID_REFRESH_TOKEN}
+        self._issued = 0
         self._server = MockServer(self._handle)
 
     def rotate(self) -> None:
@@ -95,6 +102,8 @@ class Oidc:
             return Reply(200, self.jwks, [("Content-Type", "application/json")])
         if request.path == "/token" and request.method == "POST":
             form = dict(parse_qsl(request.body.decode()))
+            if self.rotation_chain:
+                return self._rotate(form)
             if form.get("grant_type") != "refresh_token" or form.get("refresh_token") != VALID_REFRESH_TOKEN:
                 return Reply.json(400, {"error": "invalid_grant", "error_description": "refresh token expired"})
             proof = request.header("DPoP")
@@ -111,6 +120,25 @@ class Oidc:
                 },
             )
         return Reply(404, b"not found")
+
+    def _rotate(self, form: dict[str, str]) -> Reply:
+        token = form.get("refresh_token")
+        if form.get("grant_type") != "refresh_token" or token not in self._live_refresh_tokens:
+            return Reply.json(400, {"error": "invalid_grant", "error_description": "refresh token reused"})
+        self._live_refresh_tokens.discard(token)
+        self._issued += 1
+        issued = f"refresh-{self._issued}"
+        self._live_refresh_tokens.add(issued)
+        return Reply.json(
+            200,
+            {
+                "access_token": self.token(self.claims()),
+                "token_type": "Bearer",
+                "expires_in": 600,
+                "refresh_token": issued,
+                "refresh_expires_in": 86400,
+            },
+        )
 
     def _dpop_token(self, proof: str) -> Reply:
         try:

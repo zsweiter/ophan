@@ -81,10 +81,8 @@ policy auth "api" {
     refresh {
         sources { cookie { name = "op_refresh" } }       # where the refresh token is read from
         # dpop_header = "DPoP-Refresh"                   # the default
-        inject {
-            access_token  { header { name = "X-Access-Token" } }
-            refresh_token { cookie { name = "op_refresh" path = "/" } }
-        }
+        # without inject, the access token read from Authorization goes back in X-Access-Token
+        # and the refresh token in its cookie
     }
 }
 ```
@@ -111,7 +109,8 @@ policy auth "api" {
 
 3. The gateway checks both proofs, sends `DPoP-Refresh` unchanged to the token endpoint with the
    refresh token and `client_id` (and `client_secret` for a confidential client), passes the
-   request on, and returns the new tokens with `inject`: here the access token in
+   request on, and returns the new tokens the way they came (see
+   [Inject](/authentication#inject-returning-the-new-tokens)): here the access token in
    `X-Access-Token` and the rotated refresh token in its cookie.
 
 Before it asks the authorization server, the gateway checks that the client holds the key the
@@ -127,7 +126,9 @@ session is bound to:
 
 Any failure answers `401`, and the authorization server is not asked. Requests of one session
 that refresh at the same time share a single token request, so a rotated refresh token is never
-sent twice. `DPoP-Refresh` is removed before the request reaches the upstream.
+sent twice. `DPoP-Refresh` is removed before the request reaches the upstream, and so are the
+expired access token and its `DPoP` proof: the upstream reads the claims of the new token from
+`x-user-claims`.
 
 A refresh token kept in an `HttpOnly` cookie never reaches JavaScript; a public client's refresh
 token is also bound to its key by the authorization server, so a copied cookie does not refresh

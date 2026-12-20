@@ -1712,24 +1712,14 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
         return Err("auth: refresh requires client_id".to_string());
     }
 
-    // Compile inject → TokenDestination
-    let inject_access_token_into: Box<[crate::middlewares::auth::TokenDestination]> = raw
-        .refresh
-        .as_ref()
-        .and_then(|r| r.inject.as_ref())
-        .map(|i| i.access_token.iter().map(compile_inject_target).collect::<Result<_, _>>())
-        .transpose()?
-        .unwrap_or_default();
-    let inject_refresh_token_into: Box<[crate::middlewares::auth::TokenDestination]> = raw
-        .refresh
-        .as_ref()
-        .and_then(|r| r.inject.as_ref())
-        .map(|i| i.refresh_token.iter().map(compile_inject_target).collect::<Result<_, _>>())
-        .transpose()?
-        .unwrap_or_default();
+    let inject = raw.refresh.as_ref().and_then(|r| r.inject.as_ref());
+    let inject_access_token_into = compile_inject(inject.map(|i| i.access_token.as_slice()).unwrap_or_default())?;
+    let inject_refresh_token_into = compile_inject(inject.map(|i| i.refresh_token.as_slice()).unwrap_or_default())?;
 
-    // Compile refresh sources
-    let refresh_sources = raw.refresh.as_ref().and_then(|r| r.sources.as_ref().map(compile_token_source)).transpose()?;
+    let refresh_sources = match raw.refresh.as_ref() {
+        Some(refresh) => Some(refresh.sources.as_ref().map_or(Ok(TokenSource::refresh()), compile_token_source)?),
+        None => None,
+    };
 
     // Compile skip_patterns from exclude_paths
     let skip_patterns = if raw.exclude_paths.is_empty() {
@@ -1745,7 +1735,7 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
     let dpop_source = (!inner_config.dpop_policy.is_disabled()).then(TokenSource::dpop);
     let dpop_refresh_header = compile_dpop_refresh_header(raw.refresh.as_ref())?;
 
-    Ok(AuthConfig {
+    let mut config = AuthConfig {
         client: inner_config,
         sources,
         refresh_sources,
@@ -1753,10 +1743,15 @@ fn build_auth_from_raw(raw: &RawAuthConfig) -> Result<AuthConfig, String> {
         dpop_refresh_header,
         inject_access_token_into,
         inject_refresh_token_into,
+        access_mirrors: Box::new([]),
+        refresh_mirror: None,
         token_ttl: None,
         refresh_token_ttl: None,
         skip_patterns,
-    })
+    };
+    config.prepare()?;
+
+    Ok(config)
 }
 
 fn build_waf_from_raw(raw: &RawWafConfig) -> Result<WafConfig, String> {
@@ -1903,20 +1898,26 @@ fn merge_auth_override(cfg: &mut AuthConfig, overrides: &RawAuthConfig) -> Resul
         cfg.sources = sources.iter().map(compile_token_source).collect::<Result<_, _>>()?;
     }
     if let Some(ref refresh) = overrides.refresh {
-        cfg.refresh_sources = refresh.sources.as_ref().map(compile_token_source).transpose()?;
+        if let Some(ref sources) = refresh.sources {
+            cfg.refresh_sources = Some(compile_token_source(sources)?);
+        }
         if refresh.dpop_header.is_some() {
             cfg.dpop_refresh_header = compile_dpop_refresh_header(Some(refresh))?;
         }
         if let Some(ref inject) = refresh.inject {
-            cfg.inject_access_token_into = inject.access_token.iter().map(compile_inject_target).collect::<Result<_, _>>()?;
-            cfg.inject_refresh_token_into = inject.refresh_token.iter().map(compile_inject_target).collect::<Result<_, _>>()?;
+            if !inject.access_token.is_empty() {
+                cfg.inject_access_token_into = compile_inject(&inject.access_token)?;
+            }
+            if !inject.refresh_token.is_empty() {
+                cfg.inject_refresh_token_into = compile_inject(&inject.refresh_token)?;
+            }
         }
     }
     if !overrides.exclude_paths.is_empty() {
         cfg.skip_patterns = Some(compile_exclude_patterns(&overrides.exclude_paths, "auth override")?);
     }
 
-    Ok(())
+    cfg.prepare()
 }
 
 fn compile_dpop_refresh_header(refresh: Option<&RawRefreshConfig>) -> Result<HeaderName, String> {
@@ -1944,17 +1945,45 @@ fn compile_token_source(raw: &RawTokenSource) -> Result<TokenSource, String> {
     })
 }
 
+/// Destinations of a refreshed token: without any, it goes back the way it came.
+fn compile_inject(raw: &[RawInjectTarget]) -> Result<crate::middlewares::auth::Inject, String> {
+    use crate::middlewares::auth::Inject;
+
+    if raw.is_empty() {
+        return Ok(Inject::Mirror);
+    }
+
+    Ok(Inject::To(raw.iter().map(compile_inject_target).collect::<Result<_, _>>()?))
+}
+
 fn compile_inject_target(raw: &RawInjectTarget) -> Result<crate::middlewares::auth::TokenDestination, String> {
     use crate::middlewares::auth::TokenDestination;
     use ophan_net::http::cookies::SameSite;
 
     match raw {
-        RawInjectTarget::Header { name } => HeaderName::from_bytes(name.as_bytes())
-            .map(|name| TokenDestination::Header { name })
-            .map_err(|_| format!("inject: invalid header name '{name}'")),
+        RawInjectTarget::Header { name, prefix } => {
+            let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| format!("inject: invalid header name '{name}'"))?;
+            let prefix = prefix.map(str::trim).filter(|p| !p.is_empty());
+            if let Some(scheme) = prefix
+                && !scheme.bytes().all(is_token_char)
+            {
+                return Err(format!(
+                    "inject: header '{name}': prefix \"{scheme}\" must be an authentication scheme, such as \"Bearer\""
+                ));
+            }
+            Ok(TokenDestination::Header { name: header, prefix: prefix.map(str::to_owned) })
+        },
         RawInjectTarget::Cookie(cookie) => {
             if cookie.name.is_empty() {
                 return Err("inject: cookie needs a name".to_string());
+            }
+            if let Some(prefix) = cookie.prefix
+                && !prefix.bytes().all(is_cookie_octet)
+            {
+                return Err(format!(
+                    "inject: cookie '{}': prefix \"{prefix}\" has characters a cookie value cannot carry (spaces, quotes, ',', ';' or '\\')",
+                    cookie.name
+                ));
             }
             let same_site = match cookie.same_site.map(str::to_ascii_lowercase).as_deref() {
                 None | Some("strict") => SameSite::Strict,
@@ -1974,15 +2003,63 @@ fn compile_inject_target(raw: &RawInjectTarget) -> Result<crate::middlewares::au
                     cookie.name
                 ));
             }
+            let path = cookie.path.unwrap_or("/");
+            let domain = cookie.domain.map(|domain| compile_cookie_domain(cookie.name, domain)).transpose()?;
+
+            if cookie.name.starts_with("__Host-") && (!secure || path != "/" || domain.is_some()) {
+                return Err(format!(
+                    "inject: cookie '{}': a __Host- cookie needs secure = true and path = \"/\", and no domain",
+                    cookie.name
+                ));
+            }
+            if cookie.name.starts_with("__Secure-") && !secure {
+                return Err(format!(
+                    "inject: cookie '{}': a __Secure- cookie needs secure = true",
+                    cookie.name
+                ));
+            }
+
             Ok(TokenDestination::Cookie {
                 name: cookie.name.to_string(),
-                path: cookie.path.unwrap_or("/").to_string(),
+                prefix: cookie.prefix.filter(|p| !p.is_empty()).map(str::to_owned),
+                path: path.to_string(),
+                domain,
                 secure,
                 http_only: cookie.http_only.unwrap_or(true),
                 same_site,
             })
         },
     }
+}
+
+/// RFC 9110 §5.6.2 `tchar`: the characters of an authentication scheme.
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// RFC 6265 §4.1.1 `cookie-octet`: what a cookie value may carry without quoting.
+fn is_cookie_octet(b: u8) -> bool {
+    matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E)
+}
+
+/// The `Domain` of an inject cookie: a host name, without the leading dot browsers ignore.
+fn compile_cookie_domain(cookie: &str, domain: &str) -> Result<String, String> {
+    let host = domain.strip_prefix('.').unwrap_or(domain).to_ascii_lowercase();
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+
+    if !valid {
+        return Err(format!("inject: cookie '{cookie}': invalid domain \"{domain}\""));
+    }
+
+    Ok(host)
 }
 
 fn compile_waf_rules(_raw: &[RawWafRule]) -> Arc<CompiledWafRules> {
@@ -4057,7 +4134,9 @@ mod tests {
         let cookie = |same_site, secure| {
             RawInjectTarget::Cookie(RawCookieConfig {
                 name: "op_token",
+                prefix: None,
                 path: Some("/app"),
+                domain: None,
                 http_only: Some(false),
                 secure,
                 same_site,
@@ -4065,8 +4144,9 @@ mod tests {
         };
 
         match compile_inject_target(&cookie(Some("lax"), None)).unwrap() {
-            TokenDestination::Cookie { name, path, secure, http_only, same_site } => {
+            TokenDestination::Cookie { name, path, domain, secure, http_only, same_site, .. } => {
                 assert_eq!((name.as_str(), path.as_str()), ("op_token", "/app"));
+                assert_eq!(domain, None);
                 assert!(secure);
                 assert!(!http_only);
                 assert_eq!(same_site, SameSite::Lax);
@@ -4082,17 +4162,189 @@ mod tests {
         assert!(err.contains("secure"), "{err}");
         let err = compile_inject_target(&cookie(Some("sometimes"), None)).unwrap_err();
         assert!(err.contains("same_site"), "{err}");
-        let err = compile_inject_target(&RawInjectTarget::Header { name: "bad header" }).unwrap_err();
+        let err = compile_inject_target(&RawInjectTarget::Header { name: "bad header", prefix: None }).unwrap_err();
         assert!(err.contains("bad header"), "{err}");
         let err = compile_inject_target(&RawInjectTarget::Cookie(RawCookieConfig {
             name: "",
+            prefix: None,
             path: None,
+            domain: None,
             http_only: None,
             secure: None,
             same_site: None,
         }))
         .unwrap_err();
         assert!(err.contains("name"), "{err}");
+    }
+
+    fn cookie_target<'a>(name: &'a str, path: Option<&'a str>, domain: Option<&'a str>) -> RawInjectTarget<'a> {
+        RawInjectTarget::Cookie(RawCookieConfig {
+            name,
+            prefix: None,
+            path,
+            domain,
+            http_only: None,
+            secure: None,
+            same_site: None,
+        })
+    }
+
+    #[test]
+    fn inject_cookie_domain_is_a_host_name() {
+        use crate::middlewares::auth::TokenDestination;
+
+        for (written, kept) in [("example.com", "example.com"), (".Example.COM", "example.com")] {
+            match compile_inject_target(&cookie_target("op", None, Some(written))).unwrap() {
+                TokenDestination::Cookie { domain, .. } => assert_eq!(domain.as_deref(), Some(kept)),
+                other => panic!("expected a cookie, got {other:?}"),
+            }
+        }
+
+        for invalid in ["", ".", "exa mple.com", "example.com/path", "-example.com", "example.com:443"] {
+            let err = compile_inject_target(&cookie_target("op", None, Some(invalid))).unwrap_err();
+            assert!(err.contains("invalid domain"), "{invalid}: {err}");
+        }
+    }
+
+    #[test]
+    fn inject_cookie_name_prefixes_are_enforced() {
+        assert!(compile_inject_target(&cookie_target("__Host-op", None, None)).is_ok());
+
+        let err = compile_inject_target(&cookie_target("__Host-op", None, Some("example.com"))).unwrap_err();
+        assert!(err.contains("__Host-"), "{err}");
+        let err = compile_inject_target(&cookie_target("__Host-op", Some("/api"), None)).unwrap_err();
+        assert!(err.contains("__Host-"), "{err}");
+
+        let insecure = RawInjectTarget::Cookie(RawCookieConfig {
+            name: "__Secure-op",
+            prefix: None,
+            path: None,
+            domain: None,
+            http_only: None,
+            secure: Some(false),
+            same_site: None,
+        });
+        assert!(compile_inject_target(&insecure).unwrap_err().contains("__Secure-"));
+    }
+
+    #[test]
+    fn inject_prefixes_must_fit_where_they_are_written() {
+        use crate::middlewares::auth::TokenDestination;
+
+        let header = |prefix| RawInjectTarget::Header { name: "X-Api-Token", prefix: Some(prefix) };
+        assert!(matches!(
+            compile_inject_target(&header(" Token ")).unwrap(),
+            TokenDestination::Header { prefix: Some(p), .. } if p == "Token"
+        ));
+        assert!(compile_inject_target(&header("To ken")).unwrap_err().contains("authentication scheme"));
+
+        let cookie = |prefix| {
+            RawInjectTarget::Cookie(RawCookieConfig {
+                name: "op",
+                prefix: Some(prefix),
+                path: None,
+                domain: None,
+                http_only: None,
+                secure: None,
+                same_site: None,
+            })
+        };
+        assert!(matches!(
+            compile_inject_target(&cookie("tk_")).unwrap(),
+            TokenDestination::Cookie { prefix: Some(p), .. } if p == "tk_"
+        ));
+        for invalid in ["Bearer ", "a;b", "q\"", "a,b"] {
+            assert!(
+                compile_inject_target(&cookie(invalid)).unwrap_err().contains("cannot carry"),
+                "{invalid}"
+            );
+        }
+    }
+
+    fn refreshing<'a>(refresh: RawRefreshConfig<'a>) -> RawAuthConfig<'a> {
+        RawAuthConfig {
+            client_id: Some("edge"),
+            refresh: Some(refresh),
+            ..raw_auth()
+        }
+    }
+
+    #[test]
+    fn refresh_without_inject_mirrors_the_sources() {
+        use crate::middlewares::auth::Inject;
+
+        let cfg = build_auth_from_raw(&refreshing(raw_refresh(None, None))).unwrap();
+        assert_eq!(cfg.inject_access_token_into, Inject::Mirror);
+        assert_eq!(cfg.inject_refresh_token_into, Inject::Mirror);
+        assert!(matches!(&cfg.refresh_sources, Some(TokenSource::Cookie { name, prefix: None }) if name == "refresh_token"));
+
+        let only_refresh = RawRefreshConfig {
+            inject: Some(RawInjectConfig {
+                access_token: vec![],
+                refresh_token: vec![cookie_target("op_refresh", None, None)],
+            }),
+            ..raw_refresh(None, None)
+        };
+        let cfg = build_auth_from_raw(&refreshing(only_refresh)).unwrap();
+        assert_eq!(cfg.inject_access_token_into, Inject::Mirror);
+        assert!(matches!(cfg.inject_refresh_token_into, Inject::To(_)));
+    }
+
+    #[test]
+    fn refresh_needs_inject_for_sources_without_a_counterpart() {
+        let query = |name| RawTokenSource::QueryParam { name, prefix: None };
+
+        let raw = RawAuthConfig {
+            sources: Some(vec![query("access_token")]),
+            ..refreshing(raw_refresh(None, None))
+        };
+        let err = build_auth_from_raw(&raw).unwrap_err();
+        assert!(
+            err.contains("query parameter 'access_token'") && err.contains("inject.access_token"),
+            "{err}"
+        );
+
+        let raw = refreshing(RawRefreshConfig { sources: Some(query("refresh")), ..raw_refresh(None, None) });
+        let err = build_auth_from_raw(&raw).unwrap_err();
+        assert!(err.contains("inject.refresh_token"), "{err}");
+
+        let raw = RawAuthConfig {
+            sources: Some(vec![query("access_token")]),
+            ..refreshing(RawRefreshConfig {
+                inject: Some(RawInjectConfig {
+                    access_token: vec![RawInjectTarget::Header { name: "X-Access-Token", prefix: None }],
+                    refresh_token: vec![],
+                }),
+                ..raw_refresh(None, None)
+            })
+        };
+        assert!(build_auth_from_raw(&raw).is_ok());
+
+        let raw = RawAuthConfig { sources: Some(vec![query("access_token")]), ..raw_auth() };
+        assert!(build_auth_from_raw(&raw).is_ok(), "without refresh, nothing goes back");
+
+        let prefixed = vec![RawTokenSource::Cookie { name: "op", prefix: Some("tk_") }];
+        let raw = RawAuthConfig {
+            sources: Some(prefixed.clone()),
+            ..refreshing(raw_refresh(None, None))
+        };
+        assert!(build_auth_from_raw(&raw).unwrap_err().contains("cookie 'op' with a prefix"));
+
+        let raw = RawAuthConfig {
+            sources: Some(prefixed),
+            ..refreshing(RawRefreshConfig {
+                inject: Some(RawInjectConfig {
+                    access_token: vec![cookie_target("op", None, None)],
+                    refresh_token: vec![],
+                }),
+                ..raw_refresh(None, None)
+            })
+        };
+        let cfg = build_auth_from_raw(&raw).unwrap();
+        assert!(matches!(
+            &cfg.inject_access_token_into,
+            crate::middlewares::auth::Inject::To(d) if matches!(&d[0], crate::middlewares::auth::TokenDestination::Cookie { prefix: Some(p), .. } if p == "tk_")
+        ));
     }
 
     #[test]
