@@ -119,7 +119,7 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
                 );
             },
         };
-        
+
         ctx.client_known = true;
         ctx.scheme = listener.client_scheme(tls, peer, headers);
         ctx.peer_trusted = listener.trusts(peer, headers);
