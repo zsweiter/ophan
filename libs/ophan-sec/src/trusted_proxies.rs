@@ -1,7 +1,7 @@
 use flatkit::net::{IpNet, IpSet};
 use http::header::GetAll;
 use http::{HeaderMap, HeaderName, HeaderValue};
-use ophan_net::http::header;
+use ophan_net::http::{Scheme, header};
 use std::net::IpAddr;
 
 /// What happens to a connection that does not come from a trusted proxy.
@@ -141,7 +141,7 @@ impl TrustedProxies {
     ///
     /// The last value is the one the closest proxy wrote; anything other than exactly `http`
     /// or `https` is ignored.
-    pub fn forwarded_scheme(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<&'static str> {
+    pub fn forwarded_scheme(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<Scheme> {
         if !self.trusts(peer, headers) {
             return None;
         }
@@ -149,13 +149,7 @@ impl TrustedProxies {
         let values = headers.get_all(header::X_FORWARDED_PROTO);
         let last = values.iter().next_back()?.as_bytes().rsplit(|b| *b == b',').next()?.trim_ascii();
 
-        if last.eq_ignore_ascii_case(b"https") {
-            Some("https")
-        } else if last.eq_ignore_ascii_case(b"http") {
-            Some("http")
-        } else {
-            None
-        }
+        Scheme::from_name(last)
     }
 
     /// Resolves the client address of a connection that passed [`Self::admits`].
@@ -305,11 +299,11 @@ mod tests {
 
         assert_eq!(
             tp.forwarded_scheme(cf, &headers(&header::X_FORWARDED_PROTO, "https, http")),
-            Some("http")
+            Some(Scheme::Http)
         );
         assert_eq!(
             tp.forwarded_scheme(cf, &headers(&header::X_FORWARDED_PROTO, "HTTPS")),
-            Some("https")
+            Some(Scheme::Https)
         );
         assert_eq!(tp.forwarded_scheme(cf, &headers(&header::X_FORWARDED_PROTO, "gopher")), None);
         assert_eq!(

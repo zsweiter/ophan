@@ -20,6 +20,7 @@ use crate::{
 
 use bytes::Bytes;
 use http::StatusCode;
+use ophan_net::http::Scheme;
 use ophan_net::http::vary::VarySet;
 use ophan_net::proxy::{RequestParts, ResponseParts};
 
@@ -40,7 +41,7 @@ pub struct PolicyContext {
 pub struct PolicyScope<'a> {
     pub client_addr: IpAddr,
     /// Scheme the client used.
-    pub scheme: &'static str,
+    pub scheme: Scheme,
     pub policies: &'a mut PolicyContext,
     pub vary: &'a mut VarySet,
 }
@@ -69,7 +70,7 @@ impl TestScope {
     pub fn scope(&mut self) -> PolicyScope<'_> {
         PolicyScope {
             client_addr: self.client_addr,
-            scheme: "http",
+            scheme: Scheme::Http,
             policies: &mut self.policies,
             vary: &mut self.vary,
         }
@@ -147,7 +148,7 @@ impl Pipeline {
         }
 
         if let Some(auth) = route.auth_policy.as_ref() {
-            let scheme = ctx.scheme;
+            let scheme = ctx.scheme.as_str();
             match self.auth_middleware.on_request_with_scheme(req, scheme, auth, ctx).await {
                 FilterAction::Continue => { /* continue */ },
                 action => return action,

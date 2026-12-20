@@ -145,6 +145,9 @@ knowledge) on plaintext listeners. An HTTP/1 connection is recycled after 10,000
 | `grpc`          | gRPC (HTTP/2 based) | <span class="status-badge badge-dev">In development</span> |
 | `https` / `wss` | TLS-enabled aliases | <span class="status-badge badge-dev">In development</span> |
 
+The listener's `protocols` turns HTTP/2 on; it does not filter WebSocket. A route accepts
+WebSocket when its own `protocols` lists it (see [Routing](/routing#websocket)).
+
 ## TLS Block
 
 | Property      | Type     | Required | Description                                                                          |

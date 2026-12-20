@@ -190,7 +190,7 @@ impl Telemetry {
         let mut attributes = vec![
             ("http.request.method", AttributeValue::Str(request.method.to_string())),
             ("url.path", AttributeValue::Str(request.uri.path().to_string())),
-            ("url.scheme", AttributeValue::Str(ctx.scheme.to_string())),
+            ("url.scheme", AttributeValue::Str(ctx.scheme.as_str().to_string())),
             ("ophan.gateway", AttributeValue::Str(self.gateway.to_string())),
             (
                 "ophan.request_id",

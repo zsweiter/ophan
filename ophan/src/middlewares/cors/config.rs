@@ -1,4 +1,5 @@
 use http::HeaderValue;
+use ophan_net::http::Scheme;
 use std::fmt;
 use std::time::Duration;
 
@@ -240,31 +241,9 @@ impl TryFrom<&str> for OriginPattern {
             }));
         }
 
-        let full_origin = format!("{}{host}", scheme.as_str()).into_bytes().into_boxed_slice();
+        let full_origin = format!("{scheme}://{host}").into_bytes().into_boxed_slice();
 
         Ok(Self::Exact(full_origin))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scheme {
-    Http,
-    Https,
-}
-
-impl Scheme {
-    pub const fn as_bytes(&self) -> &[u8] {
-        match self {
-            Scheme::Http => b"http://".as_slice(),
-            Scheme::Https => b"https://".as_slice(),
-        }
-    }
-
-    pub const fn as_str(&self) -> &str {
-        unsafe {
-            // Always safe
-            std::str::from_utf8_unchecked(self.as_bytes())
-        }
     }
 }
 
@@ -276,15 +255,11 @@ pub struct WildcardOrigin {
 
 impl WildcardOrigin {
     pub fn matches(&self, origin: &[u8]) -> bool {
-        let scheme = self.scheme.as_bytes(); // e.g., b"https://"
-
-        // Ensure the origin starts with the correct scheme
-        let Some(host_part) = origin.strip_prefix(scheme) else {
+        let Some((scheme, host)) = Scheme::split_origin(origin) else {
             return false;
         };
 
-        // (e.g., ".example.com")
-        host_part.len() > self.suffix.len() && host_part.ends_with(&self.suffix)
+        scheme == self.scheme && host.len() > self.suffix.len() && host.ends_with(&self.suffix)
     }
 }
 

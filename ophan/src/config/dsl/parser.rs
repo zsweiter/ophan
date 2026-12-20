@@ -1406,7 +1406,7 @@ fn set_auth_audiences<'a>(
     if audiences.is_empty() {
         return Err(body.error("auth: audiences must name at least one audience"));
     }
-    
+
     config.audiences = audiences;
     config.audience_legacy = legacy;
     Ok(())

@@ -177,7 +177,8 @@ the methods of the path.
 ## Client Protocols
 
 `protocols` restricts the protocols a client may use on the route. Without it the route
-accepts every protocol.
+accepts every protocol but WebSocket, which has to be listed: a WebSocket handshake on a route
+that does not list it gets `426`.
 
 ```hcl
 path "/ws" {
@@ -206,6 +207,13 @@ HTTP/2. The listener must accept the protocol too (`http2` for gRPC).
 
 ### WebSocket
 
+```hcl
+path "/*" {
+    backend   = upstream("vite")
+    protocols = ["http1", "websocket"]
+}
+```
+
 A route that accepts `websocket` forwards the upgrade to any server of its upstream, always on
 an HTTP/1.1 connection: HTTP/2 has no `Upgrade` (WebSocket over HTTP/2 is the extended `CONNECT`
 of RFC 8441, which Ophan does not speak), so the server protocol only applies to the other
@@ -228,8 +236,24 @@ path "/*" {
 ```
 
 When a tunnel times out it is closed without a WebSocket close frame. Clients such as the Vite
-HMR client treat that as a lost server and reload the page, so `tunnel` must be longer than the
-longest silence of the application: Vite's client only pings every `server.hmr.timeout` (30s).
+HMR client treat that as a lost server and reload the page. Each direction of the tunnel is timed
+on its own, so the client's pings do not keep the server's direction alive: `tunnel` must be
+longer than the longest time either side stays silent. The Vite server sends nothing while no
+file changes, which is why the default is long.
+
+Browsers apply no CORS check to WebSockets, so a page of any site could open one with the user's
+cookies (Cross-Site WebSocket Hijacking). Ophan answers `403` to a handshake whose `Origin` is
+not the host and port the request was sent to, unless the route's CORS policy lists it in
+`allow_origins`. A handshake without `Origin` comes from a client that is not a browser and is
+not checked.
+
+```hcl
+path "/live" {
+    backend   = upstream("realtime")
+    protocols = ["http1", "websocket"]
+    policies  { cors = "web" }        # allow_origins = ["https://app.example.com"]
+}
+```
 
 ## Backend Targets
 

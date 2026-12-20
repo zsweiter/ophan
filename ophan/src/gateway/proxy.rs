@@ -119,10 +119,12 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
                 );
             },
         };
+        
         ctx.client_known = true;
         ctx.scheme = listener.client_scheme(tls, peer, headers);
         ctx.peer_trusted = listener.trusts(peer, headers);
         ctx.peer = peer;
+        ctx.protocol = RequestProtocol::from(session.req_header());
 
         if lifecycle::is_draining() {
             session.set_keepalive(None);
@@ -257,9 +259,11 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
             },
         };
 
-        if !route.protocols.is_any()
-            && let Some(error) = route.protocols.rejection(request)
-        {
+        if let Some(error) = route.protocols.check(ctx.protocol) {
+            return Box::pin(self.responder().reject(session, ctx, error)).await;
+        }
+
+        if let Some(error) = request_line::cross_origin_upgrade(request, ctx.protocol, ctx.scheme, route.cors_policy.as_deref()) {
             return Box::pin(self.responder().reject(session, ctx, error)).await;
         }
 
@@ -382,10 +386,8 @@ impl pingora::proxy::ProxyHttp for OphanGateway {
         }
 
         ctx.tunnel_timeout = None;
-        let websocket =
-            session.as_downstream().is_upgrade_req() && RequestProtocol::of(session.req_header()) == RequestProtocol::WebSocket;
 
-        if websocket {
+        if ctx.protocol == RequestProtocol::WebSocket {
             let tunnel = route.timeouts.as_ref().and_then(|t| t.tunnel).unwrap_or(DEFAULT_TUNNEL_TIMEOUT);
             peer.options.alpn = ALPN::H1;
             peer.options.read_timeout = Some(tunnel);

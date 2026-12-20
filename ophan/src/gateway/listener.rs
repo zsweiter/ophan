@@ -1,6 +1,7 @@
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use http::HeaderMap;
+use ophan_net::http::Scheme;
 use ophan_sec::l4::ListenerFirewall;
 use ophan_sec::{ClientAddress, TrustedProxies};
 use pingora::listeners::PreTlsProcess;
@@ -75,12 +76,15 @@ impl ListenerRuntime {
     }
 
     /// Scheme the client used: TLS on this listener, or `X-Forwarded-Proto` from a trusted proxy.
-    pub fn client_scheme(&self, tls: bool, peer: Option<IpAddr>, headers: &HeaderMap) -> &'static str {
+    pub fn client_scheme(&self, tls: bool, peer: Option<IpAddr>, headers: &HeaderMap) -> Scheme {
         if tls {
-            return "https";
+            return Scheme::Https;
         }
 
-        self.trusted_proxies.as_ref().and_then(|tp| tp.forwarded_scheme(peer, headers)).unwrap_or("http")
+        self.trusted_proxies
+            .as_ref()
+            .and_then(|tp| tp.forwarded_scheme(peer, headers))
+            .unwrap_or(Scheme::Http)
     }
 
     /// Connection access: the firewall and, with `on_untrusted = reject`, the trusted proxies.

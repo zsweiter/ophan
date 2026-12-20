@@ -15,6 +15,11 @@ All notable changes to Ophan are documented here. The format follows
 
 ### Changed
 
+- **Breaking**: a route without `protocols` no longer accepts WebSocket. A handshake on it gets
+  `426`; list it with `protocols = ["http1", "websocket"]`.
+- A WebSocket handshake whose `Origin` is not the host and port of the request gets `403`
+  (Cross-Site WebSocket Hijacking), unless the route's CORS `allow_origins` lists it.
+  Handshakes without `Origin`, from clients that are not browsers, are not checked.
 - WebSocket handling is chosen per request instead of per server. A route that accepts
   `websocket` forwards the upgrade to any server, always over HTTP/1.1 and with the tunnel
   timeout; plain requests to a `websocket` server now keep the route's `read`/`send` timeouts

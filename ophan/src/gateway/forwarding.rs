@@ -1,5 +1,5 @@
 use http::HeaderValue;
-use ophan_net::http::header;
+use ophan_net::http::{Scheme, header};
 use pingora::http::RequestHeader;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -12,7 +12,7 @@ pub struct Forwarding<'a> {
     pub peer: Option<IpAddr>,
     pub peer_trusted: bool,
     pub client: IpAddr,
-    pub scheme: &'static str,
+    pub scheme: Scheme,
     /// `Host` received from the client.
     pub host: Option<&'a HeaderValue>,
 }
@@ -43,7 +43,10 @@ impl Forwarding<'_> {
         }
 
         request.insert_header(header::wire::X_REAL_IP, client)?;
-        request.insert_header(header::wire::X_FORWARDED_PROTO, HeaderValue::from_static(self.scheme))?;
+        request.insert_header(
+            header::wire::X_FORWARDED_PROTO,
+            HeaderValue::from_static(self.scheme.as_str()),
+        )?;
 
         match self.host {
             Some(host) => request.insert_header(header::wire::X_FORWARDED_HOST, host.clone())?,
@@ -238,7 +241,7 @@ mod tests {
             peer: Some("0:0:0:0:0:0:1:0".parse().unwrap()),
             peer_trusted: true,
             client: "2001:db8::1".parse().unwrap(),
-            scheme: "https",
+            scheme: Scheme::Https,
             host: Some(&host),
         }
         .apply(&mut req)
@@ -260,7 +263,7 @@ mod tests {
             peer: Some("203.0.113.9".parse().unwrap()),
             peer_trusted: false,
             client: "203.0.113.9".parse().unwrap(),
-            scheme: "http",
+            scheme: Scheme::Http,
             host: Some(&host),
         }
         .apply(&mut req)
@@ -281,7 +284,7 @@ mod tests {
             peer: Some("173.245.48.10".parse().unwrap()),
             peer_trusted: true,
             client: "198.51.100.7".parse().unwrap(),
-            scheme: "https",
+            scheme: Scheme::Https,
             host: Some(&host),
         }
         .apply(&mut req)

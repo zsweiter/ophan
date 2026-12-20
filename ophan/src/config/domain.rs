@@ -7,12 +7,13 @@ use ahash::AHashMap;
 use flatkit::net::HostAddr;
 use flatkit::sizes::ByteSize;
 use flatkit::str::ImmerStr;
-use http::{HeaderName, HeaderValue};
+use http::{HeaderName, HeaderValue, Version, header};
 use ophan_net::http::HttpMethodSet;
 use ophan_net::tls::{ALPN, TlsVersion};
 use ophan_sec::TrustedProxies;
 use ophan_sec::l4::{ListenerFirewall, XdpPortRules};
 use ophan_sec::l7::WafConfig;
+use pingora::http::RequestHeader;
 
 use crate::balancer::BalanceStrategy;
 use crate::config::dsl::ConfigFileTracker;
@@ -558,15 +559,77 @@ impl Http2Mode {
 }
 
 /// Protocol a client request is made with, as a route sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestProtocol {
-    Http1,
-    Http2,
     WebSocket,
     Grpc,
+    #[default]
+    Http1,
+    Http2,
 }
 
-/// Client protocols a route accepts. An empty set accepts every protocol.
+impl From<&RequestHeader> for RequestProtocol {
+    #[inline]
+    fn from(request: &RequestHeader) -> Self {
+        Self::from_header(request)
+    }
+}
+
+impl RequestProtocol {
+    /// Detects the protocol of `request`: WebSocket upgrade, gRPC call, or HTTP version.
+    #[inline]
+    pub fn from_header(request: &RequestHeader) -> Self {
+        if Self::is_websocket_upgrade(request) {
+            return Self::WebSocket;
+        }
+
+        if Self::is_grpc(&request.headers) {
+            return Self::Grpc;
+        }
+
+        match request.version {
+            Version::HTTP_2 => Self::Http2,
+            _ => Self::Http1,
+        }
+    }
+
+    /// The upgrades pingora forwards as WebSocket (`H1UpgradePolicy::WebSocketOnly`): an
+    /// HTTP/1.1 request whose `Upgrade` is `websocket`. Pingora adds the `Connection: Upgrade`
+    /// a request lacks, so every request it would tunnel has to be classified as WebSocket here;
+    /// a stricter check would let it through as plain HTTP, past the route's protocols and the
+    /// `Origin` check.
+    #[inline]
+    fn is_websocket_upgrade(request: &RequestHeader) -> bool {
+        request.version == Version::HTTP_11
+            && request
+                .headers
+                .get(header::UPGRADE)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    }
+
+    #[inline]
+    fn is_grpc(headers: &http::HeaderMap) -> bool {
+        const PREFIX: &[u8] = b"application/grpc";
+
+        headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+            let bytes = value.as_bytes();
+            if bytes.len() < PREFIX.len() {
+                return false;
+            }
+
+            let (head, rest) = bytes.split_at(PREFIX.len());
+            if !head.eq_ignore_ascii_case(PREFIX) {
+                return false;
+            }
+
+            // Accept exact match, `+proto`/`+json`, or parameters like `; charset=utf-8`.
+            matches!(rest.first(), None | Some(b'+' | b';'))
+        })
+    }
+}
+
+/// Client protocols a route accepts. An empty set accepts every protocol but WebSocket, which
+/// a route only accepts when it lists it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouteProtocols(u8);
 
@@ -602,7 +665,10 @@ impl RouteProtocols {
             RequestProtocol::WebSocket => Self::WEBSOCKET,
             RequestProtocol::Grpc => Self::GRPC,
         };
-        self.is_any() || self.0 & bit != 0
+        match self.is_any() {
+            true => bit != Self::WEBSOCKET,
+            false => self.0 & bit != 0,
+        }
     }
 
     #[inline]
@@ -1356,12 +1422,13 @@ mod tests {
     }
 
     #[test]
-    fn test_route_protocols_empty_accepts_everything() {
+    fn test_route_protocols_empty_accepts_everything_but_websocket() {
         let any = route_protocols(&[]);
         assert!(any.is_any());
-        for p in [RequestProtocol::Http1, RequestProtocol::Http2, RequestProtocol::WebSocket, RequestProtocol::Grpc] {
+        for p in [RequestProtocol::Http1, RequestProtocol::Http2, RequestProtocol::Grpc] {
             assert!(any.accepts(p));
         }
+        assert!(!any.accepts(RequestProtocol::WebSocket));
     }
 
     #[test]

@@ -398,17 +398,29 @@ class WebSocketEcho:
         self.server.close()
 
 
-def open_tunnel(port: int) -> socket.socket:
+def handshake(
+    port: int, origin: str | None = None, method: str = "GET", connection: bool = True
+) -> tuple[socket.socket, bytes]:
+    """Sends a WebSocket handshake and returns the socket with the response head."""
     sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    extra = f"Origin: {origin}\r\n".encode() if origin else b""
+    if connection:
+        extra += b"Connection: Upgrade\r\n"
     sock.sendall(
-        b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        f"{method} /ws HTTP/1.1\r\n".encode()
+        + b"Host: localhost\r\nUpgrade: websocket\r\nContent-Length: 0\r\n"
+        b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" + extra + b"\r\n"
     )
     head = b""
     while b"\r\n\r\n" not in head:
         chunk = sock.recv(4096)
         assert chunk, f"closed before the upgrade answer: {head!r}"
         head += chunk
+    return sock, head
+
+
+def open_tunnel(port: int) -> socket.socket:
+    sock, head = handshake(port)
     assert head.startswith(b"HTTP/1.1 101"), head
     return sock
 
@@ -430,7 +442,7 @@ def test_websocket_tunnel_outlives_the_read_timeout(start, protocol):
     try:
         ophan = start(
             f"""upstreams {{ upstream "ws" {{ static_servers = [{{ endpoint = "{ws.address}", protocol = "{protocol}" }}] }} }}
-routes {{ path "/*" {{ backend = upstream("ws")  timeouts {{ read = "1s"  tunnel = "30s" }} }} }}"""
+routes {{ path "/*" {{ backend = upstream("ws")  protocols = ["http1", "websocket"]  timeouts {{ read = "1s"  tunnel = "30s" }} }} }}"""
         )
         with open_tunnel(ophan.http) as sock:
             assert echo_after(sock, 2.5), "the tunnel was cut after the 1s read timeout"
@@ -444,7 +456,7 @@ def test_websocket_tunnel_closes_after_the_tunnel_timeout(start):
     try:
         ophan = start(
             f"""upstreams {{ upstream "ws" {{ static_servers = [{{ endpoint = "{ws.address}", protocol = "websocket" }}] }} }}
-routes {{ path "/*" {{ backend = upstream("ws")  timeouts {{ tunnel = "1s" }} }} }}"""
+routes {{ path "/*" {{ backend = upstream("ws")  protocols = ["http1", "websocket"]  timeouts {{ tunnel = "1s" }} }} }}"""
         )
         with open_tunnel(ophan.http) as sock:
             assert echo_after(sock, 0.2), "the tunnel does not carry data"
@@ -474,9 +486,72 @@ def test_websocket_tunnel_outlives_the_listener_idle_timeout(start):
         ophan = start(
             f"""listeners {{ listener "http" {{ address = "127.0.0.1:${{HTTP}}"  timeouts {{ idle = "1s" }} }} }}
 upstreams {{ upstream "ws" {{ static_servers = [{{ endpoint = "{ws.address}", protocol = "websocket" }}] }} }}
-routes {{ path "/*" {{ backend = upstream("ws") }} }}"""
+routes {{ path "/*" {{ backend = upstream("ws")  protocols = ["http1", "websocket"] }} }}"""
         )
         with open_tunnel(ophan.http) as sock:
             assert echo_after(sock, 2.5), "the tunnel was cut after the 1s listener idle timeout"
+    finally:
+        ws.close()
+
+
+def test_websocket_needs_to_be_listed_in_protocols(start):
+    """A route without protocols does not accept WebSocket: 426, and the upstream sees nothing."""
+    ws = WebSocketEcho()
+    try:
+        ophan = start(
+            f"""upstreams {{ upstream "ws" {{ static_servers = ["{ws.address}"] }} }}
+routes {{ path "/*" {{ backend = upstream("ws") }} }}"""
+        )
+        sock, head = handshake(ophan.http)
+        sock.close()
+        assert head.startswith(b"HTTP/1.1 426"), head
+    finally:
+        ws.close()
+
+
+@pytest.mark.parametrize(("method", "connection"), [("GET", False), ("POST", True), ("POST", False)])
+def test_websocket_is_detected_like_pingora_tunnels_it(start, method, connection):
+    """Pingora tunnels any HTTP/1.1 request with `Upgrade: websocket`, with or without
+    `Connection: Upgrade` and whatever its method: such a handshake is held to the route's
+    protocols and to the Origin check, never let through as plain HTTP."""
+    ws = WebSocketEcho()
+    try:
+        ophan = start(
+            f"""upstreams {{ upstream "ws" {{ static_servers = ["{ws.address}"] }} }}
+routes {{
+    path "/ws" {{ backend = upstream("ws") }}
+}}"""
+        )
+        sock, head = handshake(ophan.http, method=method, connection=connection)
+        sock.close()
+        assert head.startswith(b"HTTP/1.1 426"), head
+    finally:
+        ws.close()
+
+
+@pytest.mark.parametrize(
+    ("origin", "status"),
+    [
+        ("http://localhost", b"101"),
+        ("https://evil.example", b"403"),
+        ("https://app.example", b"101"),
+    ],
+)
+def test_websocket_origin_is_checked(start, origin, status):
+    """A browser handshake from another origin is forbidden unless the route's CORS allows it."""
+    ws = WebSocketEcho()
+    try:
+        ophan = start(
+            f"""upstreams {{ upstream "ws" {{ static_servers = ["{ws.address}"] }} }}
+routes {{ path "/*" {{
+    backend   = upstream("ws")
+    protocols = ["http1", "websocket"]
+    policies  {{ cors = "web" }}
+}} }}
+policy cors "web" {{ allow_origins = ["https://app.example"] }}"""
+        )
+        sock, head = handshake(ophan.http, origin)
+        sock.close()
+        assert head.startswith(b"HTTP/1.1 " + status), head
     finally:
         ws.close()

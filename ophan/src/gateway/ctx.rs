@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use http::StatusCode;
+use ophan_net::http::Scheme;
 use ophan_net::http::vary::VarySet;
 use pingora::prelude::*;
 
 use crate::balancer::Backend;
-use crate::config::UpstreamConfig;
+use crate::config::{RequestProtocol, UpstreamConfig};
 use crate::gateway::error;
 
 use crate::logging::RequestId;
@@ -42,7 +43,10 @@ pub struct OphanCtx {
     pub request_body_bytes: u64,
     pub max_request_size: Option<u64>,
     /// Scheme the client used: TLS on our listener, or `X-Forwarded-Proto` from a trusted proxy.
-    pub scheme: &'static str,
+    pub scheme: Scheme,
+
+    /// Protocol a client request is made with, as a route sees it.
+    pub protocol: RequestProtocol,
 
     // Logging and tracing
     pub request_id: RequestId,
@@ -117,7 +121,8 @@ impl OphanCtx {
             vary: VarySet::default(),
             request_body_bytes: 0,
             max_request_size: None,
-            scheme: "http",
+            scheme: Scheme::Http,
+            protocol: RequestProtocol::default(),
 
             request_id: RequestId::empty(),
             client_request_id: None,
