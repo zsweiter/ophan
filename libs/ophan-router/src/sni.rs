@@ -29,10 +29,13 @@ impl SniTableRouter {
     /// Creates an empty router.
     #[inline]
     pub fn new() -> Self {
-        Self {
-            exact: AHashMap::with_capacity(2),
-            wildcard: AHashMap::with_capacity(1),
-        }
+        Self { exact: AHashMap::new(), wildcard: AHashMap::new() }
+    }
+
+    /// Returns `true` if no route has been registered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.wildcard.is_empty()
     }
 
     /// Registers an exact or wildcard route.
@@ -73,12 +76,17 @@ impl SniTableRouter {
             return Some(*id);
         }
 
+        if self.wildcard.is_empty() {
+            return None;
+        }
+
         if !sni.bytes().any(|b| b.is_ascii_uppercase()) {
             return self.route_wildcard(sni);
         }
 
-        let mut buf = [0u8; MAX_SNI_LEN];
-        let lower = &mut buf[..len];
+        // SAFETY: Only the first `len` bytes of the uninitialized buffer are initialized below.
+        let mut buf = std::mem::MaybeUninit::<[u8; MAX_SNI_LEN]>::uninit();
+        let lower = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), len) };
         lower.copy_from_slice(sni.as_bytes());
         lower.make_ascii_lowercase();
 
@@ -93,10 +101,6 @@ impl SniTableRouter {
 
     #[inline]
     fn route_wildcard(&self, sni: &str) -> Option<u32> {
-        if self.wildcard.is_empty() {
-            return None;
-        }
-
         let bytes = sni.as_bytes();
         let mut labels = 1;
 

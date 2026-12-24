@@ -25,8 +25,10 @@ pub struct Node<T> {
     // Whether this node contains a wildcard child.
     pub(crate) wild_child: bool,
 
-    // The first character of any static children, for fast linear search.
-    pub(crate) indices: Vec<u8>,
+    // Presence bitmap for the static children, sorted by their first byte.
+    // This allows O(1) dispatch for ASCII path bytes without storing or scanning
+    // a separate child-index array.
+    index_mask: u128,
 
     // The type of this node.
     pub(crate) node_type: NodeType,
@@ -39,8 +41,20 @@ pub struct Node<T> {
     // See `Node::at` for why an `UnsafeCell` is necessary.
     pub(crate) value: Option<UnsafeCell<T>>,
 
-    // A parameter name remapping, stored at nodes that hold values.
-    pub(crate) remapping: ParamRemapping,
+    // A parameter name remapping, stored only at nodes that hold values with parameters.
+    pub(crate) remapping: Option<Box<ParamRemapping>>,
+}
+
+// Packs a parameter remapping, avoiding an allocation when a route has no parameters.
+#[inline]
+fn pack_remapping(remapping: ParamRemapping) -> Option<Box<ParamRemapping>> {
+    (!remapping.is_empty()).then(|| Box::new(remapping))
+}
+
+// Returns the presence-bitmap bit for an ASCII static child's first byte.
+#[inline(always)]
+fn mask_bit(byte: u8) -> u128 {
+    if byte < 128 { 1u128 << byte } else { 0 }
 }
 
 /// The types of nodes a tree can hold.
@@ -114,9 +128,68 @@ impl<'node, T> InsertState<'node, T> {
     }
 }
 
+// Behavior when inserting a route that already exists with the same parameter remapping.
+trait ExistingHandler<T> {
+    fn handle(self, node: &mut Node<T>, route: &UnescapedRoute, remaining: UnescapedRef<'_>, val: T) -> Result<(), InsertError>;
+}
+
+// Plain insertion rejects duplicate routes with a conflict error.
+struct ConflictOnExisting;
+
+impl<T> ExistingHandler<T> for ConflictOnExisting {
+    fn handle(self, node: &mut Node<T>, route: &UnescapedRoute, remaining: UnescapedRef<'_>, _val: T) -> Result<(), InsertError> {
+        Err(InsertError::conflict(route, remaining, node))
+    }
+}
+
+// Route-slot insertion updates the existing value in place.
+struct UpdateOnExisting<F>(F);
+
+impl<T, F> ExistingHandler<T> for UpdateOnExisting<F>
+where
+    F: FnOnce(&mut T, T) -> Result<(), InsertError>,
+{
+    fn handle(
+        self,
+        node: &mut Node<T>,
+        _route: &UnescapedRoute,
+        _remaining: UnescapedRef<'_>,
+        val: T,
+    ) -> Result<(), InsertError> {
+        let existing = node.value.as_mut().expect("existing route node must hold a value");
+        (self.0)(existing.get_mut(), val)
+    }
+}
+
 impl<T> Node<T> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.value.is_none() && self.children.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn remapping(&self) -> &[Vec<u8>] {
+        self.remapping.as_deref().map(Vec::as_slice).unwrap_or(&[])
+    }
+
     // Insert a route into the tree.
     pub fn insert(&mut self, route: String, val: T) -> Result<(), InsertError> {
+        self.insert_impl(route, val, ConflictOnExisting)
+    }
+
+    // Inserts a route, or updates the existing value when the route already exists
+    // with the same parameter names. This traverses the tree only once.
+    pub(crate) fn insert_or_update<F>(&mut self, route: String, val: T, on_existing: F) -> Result<(), InsertError>
+    where
+        F: FnOnce(&mut T, T) -> Result<(), InsertError>,
+    {
+        self.insert_impl(route, val, UpdateOnExisting(on_existing))
+    }
+
+    fn insert_impl<H>(&mut self, route: String, val: T, on_existing: H) -> Result<(), InsertError>
+    where
+        H: ExistingHandler<T>,
+    {
         let route = UnescapedRoute::new(route.into_bytes());
         let (route, remapping) = normalize_params(route)?;
         let mut remaining = route.as_ref();
@@ -126,12 +199,13 @@ impl<T> Node<T> {
         // If the tree is empty, insert the root node.
         if self.value.is_none() && self.children.is_empty() {
             let last = self.insert_route(remaining, val)?;
-            last.remapping = remapping;
+            last.remapping = pack_remapping(remapping);
             self.node_type = NodeType::Root;
             return Ok(());
         }
 
         let mut state = InsertState { parent: self, child: None };
+        let mut on_existing = Some(on_existing);
 
         'walk: loop {
             // Find the common prefix between the route and the current node.
@@ -154,7 +228,7 @@ impl<T> Node<T> {
                 let child = Node {
                     prefix: suffix,
                     value: node.value.take(),
-                    indices: node.indices.clone(),
+                    index_mask: node.index_mask,
                     wild_child: node.wild_child,
                     children: mem::take(&mut node.children),
                     remapping: mem::take(&mut node.remapping),
@@ -164,7 +238,8 @@ impl<T> Node<T> {
 
                 // The current node now only holds the common prefix.
                 node.children = vec![child];
-                node.indices = vec![node.prefix[common_prefix]];
+                let byte = node.prefix[common_prefix];
+                node.index_mask = mask_bit(byte);
                 node.prefix = node.prefix.as_ref().slice_until(common_prefix).to_owned();
                 node.wild_child = false;
                 continue;
@@ -173,14 +248,17 @@ impl<T> Node<T> {
             if remaining.len() == common_prefix {
                 let node = state.node_mut();
 
-                // This node must not already contain a value.
+                // This node may already contain a value.
                 if node.value.is_some() {
+                    if node.remapping() == remapping {
+                        return on_existing.take().unwrap().handle(node, &route, remaining, val);
+                    }
                     return Err(InsertError::conflict(&route, remaining, node));
                 }
 
                 // Insert the value.
                 node.value = Some(UnsafeCell::new(val));
-                node.remapping = remapping;
+                node.remapping = pack_remapping(remapping);
                 return Ok(());
             }
 
@@ -252,7 +330,7 @@ impl<T> Node<T> {
                 // If this is the final route segment, insert the value.
                 if terminator == remaining.len() {
                     state.node_mut().value = Some(UnsafeCell::new(val));
-                    state.node_mut().remapping = remapping;
+                    state.node_mut().remapping = pack_remapping(remapping);
                     return Ok(());
                 }
 
@@ -262,27 +340,25 @@ impl<T> Node<T> {
 
                 // Create a static node unless we are inserting a parameter.
                 if remaining[0] != b'{' || remaining.is_escaped(0) {
-                    let child = state.node_mut().add_child(Node { node_type: NodeType::Static, priority: 1, ..Node::default() });
-                    state.node_mut().indices.push(remaining[0]);
+                    let child = state.node_mut().add_static_child(
+                        remaining[0],
+                        Node { node_type: NodeType::Static, priority: 1, ..Node::default() },
+                    );
                     state = state.set_child(child);
                 }
 
                 // Insert the remaining route.
                 let last = state.node_mut().insert_route(remaining, val)?;
-                last.remapping = remapping;
+                last.remapping = pack_remapping(remapping);
                 return Ok(());
             }
 
             // Find a child node that matches the next character in the route.
-            for mut i in 0..state.node().indices.len() {
-                if next == state.node().indices[i] {
-                    // Make sure not confuse the start of a wildcard with an escaped `{` or `}`.
-                    if matches!(next, b'{' | b'}') && !remaining.is_escaped(0) {
-                        continue;
-                    }
-
+            if let Some(i) = state.node().find_child(next) {
+                // Make sure not confuse the start of a wildcard with an escaped `{` or `}`.
+                if !matches!(next, b'{' | b'}') || remaining.is_escaped(0) {
                     // Continue searching in the child.
-                    i = state.node_mut().update_child_priority(i);
+                    state.node_mut().children[i].priority += 1;
                     state = state.set_child(i);
                     continue 'walk;
                 }
@@ -311,13 +387,11 @@ impl<T> Node<T> {
                     }
                 }
 
-                node.indices.push(next);
-                let child = node.add_child(Node::default());
-                let child = node.update_child_priority(child);
+                let child = node.add_static_child(next, Node { priority: 1, ..Node::default() });
 
                 // Insert into the newly created node.
                 let last = node.children[child].insert_route(remaining, val)?;
-                last.remapping = remapping;
+                last.remapping = pack_remapping(remapping);
                 return Ok(());
             }
 
@@ -339,6 +413,10 @@ impl<T> Node<T> {
 
                 // Catch-all routes cannot have children.
                 if state.node().node_type == NodeType::CatchAll {
+                    let node = state.node_mut();
+                    if remaining.len() == node.prefix.len() && node.value.is_some() && node.remapping() == remapping {
+                        return on_existing.take().unwrap().handle(node, &route, remaining, val);
+                    }
                     return Err(InsertError::conflict(&route, remaining, state.node()));
                 }
 
@@ -382,7 +460,7 @@ impl<T> Node<T> {
 
             // Otherwise, create a new node for the wildcard and insert the route.
             let last = state.node_mut().insert_route(remaining, val)?;
-            last.remapping = remapping;
+            last.remapping = pack_remapping(remapping);
             return Ok(());
         }
     }
@@ -532,8 +610,7 @@ impl<T> Node<T> {
             // If there is a static segment after the '/', setup the node
             // for the rest of the route.
             if prefix[0] != b'{' || prefix.is_escaped(0) {
-                node.indices.push(prefix[0]);
-                let child = node.add_child(Node { priority: 1, ..Node::default() });
+                let child = node.add_static_child(prefix[0], Node { priority: 1, ..Node::default() });
                 node = &mut node.children[child];
             }
         }
@@ -552,33 +629,51 @@ impl<T> Node<T> {
         }
     }
 
+    // Adds a static child, keeping static children sorted by their first byte
+    // and the presence bitmap in sync. Wildcards remain the last child.
+    fn add_static_child(&mut self, next: u8, child: Node<T>) -> usize {
+        let static_len = self.children.len() - usize::from(self.wild_child);
+        let pos = self.children[..static_len].partition_point(|node| node.prefix.unescaped()[0] < next);
+        self.children.insert(pos, child);
+        self.index_mask |= mask_bit(next);
+        pos
+    }
+
+    // Finds the child index for a static byte in O(1), using the ASCII presence
+    // bitmap and a population count over the preceding child bits.
+    #[inline(always)]
+    fn find_child(&self, next: u8) -> Option<usize> {
+        if matches!(self.node_type, NodeType::Param { .. }) {
+            return None;
+        }
+        if next < 128 {
+            let low = self.index_mask as u64;
+            let high = (self.index_mask >> 64) as u64;
+            let (word, bit) = if next < 64 {
+                (low, 1u64 << next)
+            } else {
+                (high, 1u64 << (next - 64))
+            };
+            if word & bit == 0 {
+                return None;
+            }
+            let before = word & (bit - 1);
+            let before = if next < 64 {
+                before.count_ones()
+            } else {
+                low.count_ones() + before.count_ones()
+            };
+            Some(before as usize)
+        } else {
+            self.children.iter().position(|node| node.prefix.unescaped().first() == Some(&next))
+        }
+    }
+
     // Adds a suffix child to this node, keeping suffixes sorted by ascending length.
     fn add_suffix_child(&mut self, child: Node<T>) -> usize {
         let i = self.children.partition_point(|node| node.prefix.len() >= child.prefix.len());
         self.children.insert(i, child);
         i
-    }
-
-    // Increments priority of the given child node, reordering the children if necessary.
-    //
-    // Returns the new index of the node.
-    fn update_child_priority(&mut self, i: usize) -> usize {
-        self.children[i].priority += 1;
-        let priority = self.children[i].priority;
-
-        // Move the node to the front as necessary.
-        let mut updated = i;
-        while updated > 0 && self.children[updated - 1].priority < priority {
-            self.children.swap(updated - 1, updated);
-            updated -= 1;
-        }
-
-        // Update the position of the indices to match.
-        if updated != i {
-            self.indices[updated..=i].rotate_right(1);
-        }
-
-        updated
     }
 
     /// Removes a route from the tree, returning the value if the route already existed.
@@ -588,6 +683,7 @@ impl<T> Node<T> {
     pub fn remove(&mut self, route: String) -> Option<T> {
         let route = UnescapedRoute::new(route.into_bytes());
         let (route, remapping) = normalize_params(route).ok()?;
+        let remapping = pack_remapping(remapping);
         let mut remaining = route.unescaped();
 
         // Check if we are removing the root node.
@@ -643,7 +739,7 @@ impl<T> Node<T> {
             }
 
             // Find a child node that matches the next character in the route.
-            if let Some(i) = node.indices.iter().position(|&c| c == next) {
+            if let Some(i) = node.find_child(next) {
                 // The route matches, remove the node.
                 if node.children[i].prefix.unescaped() == remaining {
                     return node.remove_child(i, &remapping);
@@ -670,7 +766,7 @@ impl<T> Node<T> {
     }
 
     /// Remove the child node at the given index, if the route parameters match.
-    fn remove_child(&mut self, i: usize, remapping: &ParamRemapping) -> Option<T> {
+    fn remove_child(&mut self, i: usize, remapping: &Option<Box<ParamRemapping>>) -> Option<T> {
         // Require an exact match to remove a route.
         //
         // For example, `/{a}` cannot be used to remove `/{b}`.
@@ -684,10 +780,12 @@ impl<T> Node<T> {
             let child = self.children.remove(i);
 
             match child.node_type {
-                // Remove the index if we removed a static prefix that is
+                // Clear the dispatch bit if we removed a static prefix that is
                 // not a suffix node.
                 NodeType::Static if !matches!(self.node_type, NodeType::Param { .. }) => {
-                    self.indices.remove(i);
+                    if let Some(&byte) = child.prefix.unescaped().first() {
+                        self.index_mask &= !mask_bit(byte);
+                    }
                 },
 
                 // Otherwise, we removed a wildcard.
@@ -711,7 +809,7 @@ impl<T> Node<T> {
 
         // Perform a BFS on the routing tree.
         while let Some((mut prefix, mut node)) = queue.pop_front() {
-            denormalize_params(&mut prefix, &node.remapping);
+            denormalize_params(&mut prefix, node.remapping());
 
             if let Some(value) = node.value.take() {
                 let path = String::from_utf8(prefix.unescaped().to_vec()).unwrap();
@@ -764,7 +862,8 @@ impl<T> Node<T> {
                     if *path == *node.prefix {
                         if let Some(ref value) = node.value {
                             // Remap the keys of any route parameters we accumulated during the search.
-                            params.for_each_key_mut(|(i, param)| param.key = &node.remapping[i]);
+                            let remapping = node.remapping();
+                            params.for_each_key_mut(|(i, param)| param.key = &remapping[i]);
                             return Ok((value, params));
                         }
                     }
@@ -787,7 +886,7 @@ impl<T> Node<T> {
                     let next = path[0];
 
                     // Find a child node that matches the next character in the path.
-                    if let Some(i) = node.indices.iter().position(|&c| c == next) {
+                    if let Some(i) = node.find_child(next) {
                         // Keep track of wildcard routes that we skip.
                         //
                         // We may end up needing to backtrack later in case we do not find a
@@ -833,7 +932,8 @@ impl<T> Node<T> {
                                 params.push(b"", path);
 
                                 // Remap the keys of any route parameters we accumulated during the search.
-                                params.for_each_key_mut(|(i, param)| param.key = &node.remapping[i]);
+                                let remapping = node.remapping();
+                                params.for_each_key_mut(|(i, param)| param.key = &remapping[i]);
 
                                 return Ok((value, params));
                             },
@@ -904,7 +1004,8 @@ impl<T> Node<T> {
                         params.push(b"", path);
 
                         // Remap the keys of any route parameters we accumulated during the search.
-                        params.for_each_key_mut(|(i, param)| param.key = &node.remapping[i]);
+                        let remapping = node.remapping();
+                        params.for_each_key_mut(|(i, param)| param.key = &remapping[i]);
 
                         return Ok((value, params));
                     },
@@ -920,7 +1021,8 @@ impl<T> Node<T> {
                         };
 
                         // Remap the keys of any route parameters we accumulated during the search.
-                        params.for_each_key_mut(|(i, param)| param.key = &node.remapping[i]);
+                        let remapping = node.remapping();
+                        params.for_each_key_mut(|(i, param)| param.key = &remapping[i]);
 
                         // Store the final catch-all parameter (`{*...}`).
                         let key = &node.prefix[2..node.prefix.len() - 1];
@@ -1006,7 +1108,7 @@ fn normalize_params(mut path: UnescapedRoute) -> Result<(UnescapedRoute, ParamRe
 }
 
 /// Restores `route` to it's original, denormalized form.
-pub(crate) fn denormalize_params(route: &mut UnescapedRoute, params: &ParamRemapping) {
+pub(crate) fn denormalize_params(route: &mut UnescapedRoute, params: &[Vec<u8>]) {
     let mut start = 0;
     let mut i = 0;
 
@@ -1098,7 +1200,7 @@ where
             prefix: self.prefix.clone(),
             wild_child: self.wild_child,
             node_type: self.node_type.clone(),
-            indices: self.indices.clone(),
+            index_mask: self.index_mask,
             children: self.children.clone(),
             remapping: self.remapping.clone(),
             priority: self.priority,
@@ -1109,11 +1211,11 @@ where
 impl<T> Default for Node<T> {
     fn default() -> Self {
         Self {
-            remapping: ParamRemapping::new(),
+            remapping: None,
             prefix: UnescapedRoute::default(),
             wild_child: false,
             node_type: NodeType::Static,
-            indices: Vec::new(),
+            index_mask: 0,
             children: Vec::new(),
             value: None,
             priority: 0,
@@ -1138,10 +1240,9 @@ where
         // Extra information for debugging purposes.
         #[cfg(test)]
         {
-            let indices = self.indices.iter().map(|&x| char::from_u32(x as _)).collect::<Vec<_>>();
-            let params = self.remapping.iter().map(|x| std::str::from_utf8(x).unwrap()).collect::<Vec<_>>();
+            let params = self.remapping().iter().map(|x| std::str::from_utf8(x).unwrap()).collect::<Vec<_>>();
 
-            f.field("indices", &indices).field("params", &params);
+            f.field("params", &params);
         }
 
         f.finish()
