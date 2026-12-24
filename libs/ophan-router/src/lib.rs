@@ -1,5 +1,6 @@
 pub mod error;
 
+mod bytes;
 mod escape;
 mod params;
 mod pattern;

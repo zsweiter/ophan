@@ -157,4 +157,10 @@ impl<T> VirtualHost<T> {
             catch_all: Node::default(),
         }
     }
+
+    /// The trees to search for a path, in order.
+    #[inline]
+    pub(crate) fn trees(&self) -> impl Iterator<Item = &Node<RouteSlot<T>>> {
+        [&self.tree, &self.catch_all].into_iter().filter(|tree| !tree.is_empty())
+    }
 }

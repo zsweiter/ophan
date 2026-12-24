@@ -499,6 +499,18 @@ fn remove_route() {
 }
 
 #[test]
+fn remove_route_with_an_unknown_suffix() {
+    let mut r = router();
+    r.add_route("/files/{name}.png", HttpMethodSet::all(), vec![], 1).unwrap();
+    r.add_route("/files/{name}é", HttpMethodSet::all(), vec![], 2).unwrap();
+
+    assert_eq!(r.remove("/files/{name}.jpg"), None);
+    assert_eq!(r.remove("/files/{name}éa"), None);
+    assert_eq!(r.remove("/files/{name}.png"), Some(1));
+    assert_eq!(*r.match_route(None, &http::Method::GET, "/files/aé").unwrap().value, 2);
+}
+
+#[test]
 fn duplicate_insert_returns_err() {
     let mut r = router();
     r.add_route("/path", HttpMethodSet::all(), vec![], 1).unwrap();

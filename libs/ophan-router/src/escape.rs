@@ -1,5 +1,10 @@
 use std::{fmt, ops::Range};
 
+use smallvec::SmallVec;
+
+// Short routes and prefixes are stored inline.
+type Bytes = SmallVec<[u8; 16]>;
+
 /// An unescaped route that keeps track of the position of
 /// escaped characters, i.e. '{{' or '}}'.
 ///
@@ -10,7 +15,7 @@ struct EscapedPositions(Vec<usize>);
 #[derive(Clone, Default)]
 pub struct UnescapedRoute {
     // The raw unescaped route.
-    inner: Vec<u8>,
+    inner: Bytes,
     // Escape positions are rare, so keep the metadata behind a nullable pointer
     // instead of paying for an empty `Vec` in every node.
     escaped: Option<Box<EscapedPositions>>,
@@ -32,7 +37,7 @@ impl UnescapedRoute {
         }
 
         let escaped = (!escaped.is_empty()).then(|| Box::new(EscapedPositions(escaped)));
-        Self { inner, escaped }
+        Self { inner: Bytes::from_vec(inner), escaped }
     }
 
     /// Returns true if the character at the given index was escaped.
@@ -41,8 +46,8 @@ impl UnescapedRoute {
         self.escaped.as_deref().is_some_and(|escaped| escaped.0.contains(&i))
     }
 
-    /// Replaces the characters in the given range.
-    pub fn splice(&mut self, range: Range<usize>, replace: Vec<u8>) -> impl Iterator<Item = u8> + '_ {
+    /// Replaces the characters in the given range, returning the replaced ones.
+    pub fn splice(&mut self, range: Range<usize>, replace: &[u8]) -> Vec<u8> {
         // Ignore any escaped characters in the range being replaced.
         let mut clear_escaped = false;
         if let Some(escaped) = self.escaped.as_deref_mut() {
@@ -62,7 +67,10 @@ impl UnescapedRoute {
             self.escaped = None;
         }
 
-        self.inner.splice(range, replace)
+        let start = range.start;
+        let removed = self.inner.drain(range).collect();
+        self.inner.insert_from_slice(start, replace);
+        removed
     }
 
     /// Appends another route to the end of this one.
@@ -108,7 +116,7 @@ impl UnescapedRoute {
 
     /// Returns the unescaped route.
     pub fn into_unescaped(self) -> Vec<u8> {
-        self.inner
+        self.inner.into_vec()
     }
 }
 
@@ -139,6 +147,11 @@ pub struct UnescapedRef<'a> {
 impl<'a> UnescapedRef<'a> {
     /// Converts this reference into an owned route.
     pub fn to_owned(self) -> UnescapedRoute {
+        let inner = Bytes::from_slice(self.inner);
+        if self.escaped.is_empty() {
+            return UnescapedRoute { inner, escaped: None };
+        }
+
         let mut escaped = Vec::new();
         for &i in self.escaped {
             let i = i.checked_add_signed(self.offset);
@@ -151,13 +164,17 @@ impl<'a> UnescapedRef<'a> {
 
         UnescapedRoute {
             escaped: (!escaped.is_empty()).then(|| Box::new(EscapedPositions(escaped))),
-            inner: self.inner.to_owned(),
+            inner,
         }
     }
 
     /// Returns `true` if the character at the given index was escaped.
     #[inline]
     pub fn is_escaped(&self, i: usize) -> bool {
+        if self.escaped.is_empty() {
+            return false;
+        }
+
         if let Some(i) = i.checked_add_signed(-self.offset) {
             return self.escaped.contains(&i);
         }
