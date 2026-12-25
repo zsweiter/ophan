@@ -12,11 +12,16 @@ pub struct RouteEntry<T> {
 }
 
 impl<T> RouteEntry<T> {
-    #[inline]
+    #[inline(always)]
     pub fn allows(&self, method: &http::Method) -> bool {
         self.methods.is_any() || self.methods.contains_method(method)
     }
 }
+
+/// Additional routes registered for a path pattern without bloating the common
+/// single-route slot.
+#[derive(Clone, Debug)]
+struct ExtraRoutes<T>(Vec<RouteEntry<T>>);
 
 /// The routes registered for one path pattern, each with its own methods.
 ///
@@ -25,12 +30,14 @@ impl<T> RouteEntry<T> {
 #[derive(Clone, Debug)]
 pub struct RouteSlot<T> {
     first: RouteEntry<T>,
-    rest: Vec<RouteEntry<T>>,
+    // Only allocated when a pattern is registered for more than one method.
+    rest: Option<Box<ExtraRoutes<T>>>,
 }
 
 impl<T> RouteSlot<T> {
+    #[inline]
     pub fn new(entry: RouteEntry<T>) -> Self {
-        Self { first: entry, rest: Vec::new() }
+        Self { first: entry, rest: None }
     }
 
     #[inline]
@@ -38,7 +45,7 @@ impl<T> RouteSlot<T> {
         if self.first.allows(method) {
             return Some(&self.first);
         }
-        self.rest.iter().find(|entry| entry.allows(method))
+        self.rest.as_deref()?.0.iter().find(|entry| entry.allows(method))
     }
 
     #[inline]
@@ -46,7 +53,7 @@ impl<T> RouteSlot<T> {
         if self.first.allows(method) {
             return Some(&mut self.first);
         }
-        self.rest.iter_mut().find(|entry| entry.allows(method))
+        self.rest.as_deref_mut()?.0.iter_mut().find(|entry| entry.allows(method))
     }
 
     /// Adds `entry` to the routes of this pattern.
@@ -60,7 +67,7 @@ impl<T> RouteSlot<T> {
                 entry.methods = entry.methods.without(&existing.methods);
             }
             if !entry.methods.is_empty() {
-                self.rest.push(entry);
+                self.rest.get_or_insert_with(|| Box::new(ExtraRoutes(Vec::new()))).0.push(entry);
             }
             return Ok(());
         }
@@ -69,27 +76,40 @@ impl<T> RouteSlot<T> {
             return Err(entry);
         }
 
-        for existing in std::iter::once(&mut self.first).chain(self.rest.iter_mut()) {
+        for existing in
+            std::iter::once(&mut self.first).chain(self.rest.as_deref_mut().into_iter().flat_map(|entries| entries.0.iter_mut()))
+        {
             if existing.implicit {
                 existing.methods = existing.methods.without(&entry.methods);
             }
         }
-        self.rest.retain(|existing| !existing.methods.is_empty());
+        let mut clear_rest = false;
+        if let Some(rest) = self.rest.as_deref_mut() {
+            rest.0.retain(|existing| !existing.methods.is_empty());
+            clear_rest = rest.0.is_empty();
+        }
+        if clear_rest {
+            self.rest = None;
+        }
 
         if self.first.methods.is_empty() {
             self.first = entry;
         } else {
-            self.rest.push(entry);
+            self.rest.get_or_insert_with(|| Box::new(ExtraRoutes(Vec::new()))).0.push(entry);
         }
         Ok(())
     }
 
     fn entries(&self) -> impl Iterator<Item = &RouteEntry<T>> {
-        std::iter::once(&self.first).chain(&self.rest)
+        std::iter::once(&self.first).chain(self.rest.as_deref().into_iter().flat_map(|entries| entries.0.iter()))
     }
 
     pub fn into_first(self) -> T {
         self.first.value
+    }
+
+    pub(crate) fn into_entry(self) -> RouteEntry<T> {
+        self.first
     }
 
     /// The methods this path accepts, as an `Allow` header value: `GET, HEAD, POST`.
@@ -136,5 +156,11 @@ impl<T> VirtualHost<T> {
             tree: Node::default(),
             catch_all: Node::default(),
         }
+    }
+
+    /// The trees to search for a path, in order.
+    #[inline]
+    pub(crate) fn trees(&self) -> impl Iterator<Item = &Node<RouteSlot<T>>> {
+        [&self.tree, &self.catch_all].into_iter().filter(|tree| !tree.is_empty())
     }
 }

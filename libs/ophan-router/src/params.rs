@@ -1,144 +1,175 @@
-use std::{fmt, iter, mem, slice};
+use std::{cmp::Ordering, fmt, mem::MaybeUninit, slice};
 
-/// A single URL parameter, consisting of a key and a value.
-#[derive(PartialEq, Eq, Ord, PartialOrd, Default, Copy, Clone)]
-pub(crate) struct Param<'k, 'v> {
-    // Keys and values are stored as byte slices internally by the router
-    // to avoid utf8 checks when slicing. This allows us to perform utf8
-    // validation lazily without resorting to unsafe code.
-    pub(crate) key: &'k [u8],
-    pub(crate) value: &'v [u8],
+// Most routes have a small number of dynamic parameters, so we can avoid
+// heap allocations in the common case.
+const SMALL: usize = 8;
+
+/// The parameter names of a route, in order.
+pub(crate) type ParamNames = Vec<Vec<u8>>;
+
+// The position of a parameter value in the request path.
+#[derive(Copy, Clone)]
+struct Span {
+    start: u32,
+    end: u32,
 }
 
-impl<'k, 'v> Param<'k, 'v> {
-    const EMPTY: Param<'static, 'static> = Param { key: b"", value: b"" };
+/// The positions of the parameter values found by a search, optimized to avoid allocations
+/// when possible.
+pub(crate) struct Spans {
+    // The number of initialized entries in `small`, unless `large` is in use.
+    len: usize,
+    small: [MaybeUninit<Span>; SMALL],
+    // Every span, when there are more than fit in `small`.
+    #[allow(clippy::box_collection)]
+    large: Option<Box<Vec<Span>>>,
+}
 
-    // Returns the parameter key as a string.
-    fn key_str(&self) -> &'k str {
-        std::str::from_utf8(self.key).unwrap()
+impl Spans {
+    /// Longest path whose positions fit in a span.
+    pub(crate) const MAX_PATH: usize = u32::MAX as usize;
+
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { len: 0, small: [MaybeUninit::uninit(); SMALL], large: None }
     }
 
-    // Returns the parameter value as a string.
-    fn value_str(&self) -> &'v str {
-        std::str::from_utf8(self.value).unwrap()
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match &self.large {
+            None => self.len,
+            Some(spans) => spans.len(),
+        }
+    }
+
+    // Truncates the list to the given length.
+    #[inline]
+    pub(crate) fn truncate(&mut self, n: usize) {
+        match &mut self.large {
+            None => self.len = self.len.min(n),
+            Some(spans) => spans.truncate(n),
+        }
+    }
+
+    /// Appends the value at `start..end` of the path.
+    #[inline]
+    pub(crate) fn push(&mut self, start: usize, end: usize) {
+        #[cold]
+        #[inline(never)]
+        fn push_slow(spans: &mut Spans, span: Span) {
+            let mut large = spans.large.take().unwrap_or_else(|| {
+                let mut large = Vec::with_capacity(SMALL * 2);
+                large.extend_from_slice(spans.as_slice());
+                Box::new(large)
+            });
+            large.push(span);
+            spans.large = Some(large);
+        }
+
+        debug_assert!(start <= end && end <= Self::MAX_PATH);
+        let span = Span { start: start as u32, end: end as u32 };
+        if self.large.is_none() && self.len < SMALL {
+            self.small[self.len].write(span);
+            self.len += 1;
+        } else {
+            push_slow(self, span);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Span] {
+        match &self.large {
+            // SAFETY: the first `len` entries are initialized, and `MaybeUninit<T>` has the
+            // same layout as `T`.
+            None => unsafe { std::slice::from_raw_parts(self.small.as_ptr().cast::<Span>(), self.len) },
+            Some(spans) => spans,
+        }
     }
 }
 
-impl<'k, 'v> fmt::Debug for Param<'k, 'v> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Param").field("key", &self.key_str()).field("value", &self.value_str()).finish()
+impl Clone for Spans {
+    fn clone(&self) -> Self {
+        Self { large: self.large.clone(), ..*self }
     }
 }
 
-#[derive(PartialEq, Eq, Ord, PartialOrd, Clone)]
+/// URL path parameters extracted from the matched route.
+///
+/// The route owns the names and the request path holds the values: a search only records
+/// where each value lies, and names are looked up when they are asked for.
+#[derive(Clone)]
 pub struct Params<'k, 'v> {
-    kind: ParamsKind<'k, 'v>,
+    path: &'v str,
+    names: Option<&'k ParamNames>,
+    spans: Spans,
 }
 
 impl Default for Params<'_, '_> {
     fn default() -> Self {
-        Self::new()
+        Self { path: "", names: None, spans: Spans::new() }
     }
-}
-
-// Most routes have a small number of dynamic parameters, so we can avoid
-// heap allocations in the common case.
-const SMALL: usize = 3;
-
-// A list of parameters, optimized to avoid allocations when possible.
-#[derive(PartialEq, Eq, Ord, PartialOrd, Clone)]
-enum ParamsKind<'k, 'v> {
-    Small([Param<'k, 'v>; SMALL], usize),
-    Large(Vec<Param<'k, 'v>>),
 }
 
 impl<'k, 'v> Params<'k, 'v> {
-    /// Create an empty list of parameters.
+    /// The parameters at the given positions of `path`.
+    ///
+    /// # Safety
+    ///
+    /// Every span must lie inside `path`, between character boundaries.
     #[inline]
-    pub fn new() -> Self {
-        Self { kind: ParamsKind::Small([Param::EMPTY; SMALL], 0) }
+    pub(crate) unsafe fn new(path: &'v str, names: Option<&'k ParamNames>, spans: Spans) -> Self {
+        debug_assert!(spans.as_slice().iter().all(|s| path.get(s.start as usize..s.end as usize).is_some()));
+        debug_assert_eq!(names.map_or(0, Vec::len), spans.len());
+        Self { path, names, spans }
     }
 
     /// Returns the number of parameters.
+    #[inline]
     pub fn len(&self) -> usize {
-        match self.kind {
-            ParamsKind::Small(_, len) => len,
-            ParamsKind::Large(ref vec) => vec.len(),
-        }
-    }
-
-    // Truncates the parameter list to the given length.
-    pub(crate) fn truncate(&mut self, n: usize) {
-        match &mut self.kind {
-            ParamsKind::Small(_, len) => *len = n,
-            ParamsKind::Large(vec) => vec.truncate(n),
-        }
+        self.spans.len()
     }
 
     /// Returns the value of the first parameter registered under the given key.
+    #[inline]
     pub fn get(&self, key: impl AsRef<str>) -> Option<&'v str> {
-        let key = key.as_ref().as_bytes();
-
-        match &self.kind {
-            ParamsKind::Small(arr, len) => arr.iter().take(*len).find(|param| param.key == key).map(Param::value_str),
-            ParamsKind::Large(vec) => vec.iter().find(|param| param.key == key).map(Param::value_str),
-        }
+        let key = key.as_ref();
+        self.iter().find(|(name, _)| *name == key).map(|(_, value)| value)
     }
 
     /// Returns an iterator over the parameters in the list.
+    #[inline]
     pub fn iter(&self) -> ParamsIter<'_, 'k, 'v> {
-        ParamsIter::new(self)
+        ParamsIter {
+            path: self.path,
+            names: self.names.map_or(&[][..], Vec::as_slice).iter(),
+            spans: self.spans.as_slice().iter(),
+        }
     }
 
     /// Returns `true` if there are no parameters in the list.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        match self.kind {
-            ParamsKind::Small(_, len) => len == 0,
-            ParamsKind::Large(ref vec) => vec.is_empty(),
-        }
+        self.len() == 0
     }
+}
 
-    /// Appends a key-value parameter to the list.
-    #[inline]
-    pub(crate) fn push(&mut self, key: &'k [u8], value: &'v [u8]) {
-        #[cold]
-        #[inline(never)]
-        fn drain_to_vec<T: Default>(len: usize, elem: T, arr: &mut [T; SMALL]) -> Vec<T> {
-            let mut vec = Vec::with_capacity(len + 1);
-            vec.extend(arr.iter_mut().map(mem::take));
-            vec.push(elem);
-            vec
-        }
-
-        #[cold]
-        #[inline(never)]
-        fn push_slow<'k, 'v>(vec: &mut Vec<Param<'k, 'v>>, param: Param<'k, 'v>) {
-            vec.push(param);
-        }
-
-        let param = Param { key, value };
-        match &mut self.kind {
-            ParamsKind::Small(arr, len) => {
-                if *len >= SMALL {
-                    self.kind = ParamsKind::Large(drain_to_vec(*len, param, arr));
-                    return;
-                }
-
-                arr[*len] = param;
-                *len += 1;
-            },
-
-            ParamsKind::Large(vec) => push_slow(vec, param),
-        }
+impl PartialEq for Params<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
     }
+}
 
-    // Applies a transformation function to each key.
-    #[inline]
-    pub(crate) fn for_each_key_mut(&mut self, f: impl Fn((usize, &mut Param<'k, 'v>))) {
-        match &mut self.kind {
-            ParamsKind::Small(arr, len) => arr.iter_mut().take(*len).enumerate().for_each(f),
-            ParamsKind::Large(vec) => vec.iter_mut().enumerate().for_each(f),
-        }
+impl Eq for Params<'_, '_> {}
+
+impl PartialOrd for Params<'_, '_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Params<'_, '_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.iter().cmp(other.iter())
     }
 }
 
@@ -149,44 +180,38 @@ impl fmt::Debug for Params<'_, '_> {
 }
 
 /// An iterator over the keys and values of a route's [parameters](crate::Params).
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct ParamsIter<'ps, 'k, 'v> {
-    kind: ParamsIterKind<'ps, 'k, 'v>,
-}
-
-impl<'ps, 'k, 'v> ParamsIter<'ps, 'k, 'v> {
-    fn new(params: &'ps Params<'k, 'v>) -> Self {
-        let kind = match &params.kind {
-            ParamsKind::Small(arr, len) => ParamsIterKind::Small(arr.iter().take(*len)),
-            ParamsKind::Large(vec) => ParamsIterKind::Large(vec.iter()),
-        };
-        Self { kind }
-    }
-}
-
-#[derive(Debug)]
-enum ParamsIterKind<'ps, 'k, 'v> {
-    Small(iter::Take<slice::Iter<'ps, Param<'k, 'v>>>),
-    Large(slice::Iter<'ps, Param<'k, 'v>>),
+    path: &'v str,
+    names: slice::Iter<'k, Vec<u8>>,
+    spans: slice::Iter<'ps, Span>,
 }
 
 impl<'k, 'v> Iterator for ParamsIter<'_, 'k, 'v> {
     type Item = (&'k str, &'v str);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        match self.kind {
-            ParamsIterKind::Small(ref mut iter) => iter.next().map(|p| (p.key_str(), p.value_str())),
-            ParamsIterKind::Large(ref mut iter) => iter.next().map(|p| (p.key_str(), p.value_str())),
-        }
+        let name = self.names.next()?;
+        let span = self.spans.next()?;
+        // SAFETY: names are parts of a route pattern (`&str`) split on ASCII braces.
+        let name = unsafe { std::str::from_utf8_unchecked(name) };
+        // SAFETY: guaranteed by the caller of `Params::new`.
+        let value = unsafe { self.path.get_unchecked(span.start as usize..span.end as usize) };
+        Some((name, value))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.spans.size_hint()
     }
 }
 
-impl ExactSizeIterator for ParamsIter<'_, '_, '_> {
-    fn len(&self) -> usize {
-        match self.kind {
-            ParamsIterKind::Small(ref iter) => iter.len(),
-            ParamsIterKind::Large(ref iter) => iter.len(),
-        }
+impl ExactSizeIterator for ParamsIter<'_, '_, '_> {}
+
+impl fmt::Debug for ParamsIter<'_, '_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
     }
 }
 
@@ -194,45 +219,80 @@ impl ExactSizeIterator for ParamsIter<'_, '_, '_> {
 mod tests {
     use super::*;
 
+    const PATH: &str = "0123456789abcdef";
+
+    fn names(count: usize) -> ParamNames {
+        (0..count).map(|i| format!("p{i}").into_bytes()).collect()
+    }
+
+    fn spans(count: usize) -> Spans {
+        let mut spans = Spans::new();
+        for i in 0..count {
+            spans.push(i, i + 1);
+            assert_eq!(spans.len(), i + 1);
+        }
+        spans
+    }
+
+    fn params(names: &ParamNames, spans: Spans) -> Params<'_, 'static> {
+        // SAFETY: the spans of these tests lie inside the ASCII path.
+        unsafe { Params::new(PATH, Some(names), spans) }
+    }
+
+    fn assert_values(params: &Params<'_, '_>, count: usize) {
+        assert_eq!(params.iter().len(), count);
+        for i in 0..count {
+            assert_eq!(params.get(format!("p{i}")), Some(&PATH[i..i + 1]));
+        }
+        assert_eq!(params.get(format!("p{count}")), None);
+    }
+
     #[test]
     fn heap_alloc() {
-        let vec = vec![("hello", "hello"), ("world", "world"), ("foo", "foo"), ("bar", "bar"), ("baz", "baz")];
+        let names = names(SMALL + 4);
+        let params = params(&names, spans(SMALL + 4));
 
-        let mut params = Params::new();
-        for (key, value) in vec.clone() {
-            params.push(key.as_bytes(), value.as_bytes());
-            assert_eq!(params.get(key), Some(value));
-        }
-
-        match params.kind {
-            ParamsKind::Large(..) => {},
-            _ => panic!(),
-        }
-
-        assert!(params.iter().eq(vec.clone()));
+        assert!(params.spans.large.is_some());
+        assert_values(&params, SMALL + 4);
+        assert_values(&params.clone(), SMALL + 4);
     }
 
     #[test]
     fn stack_alloc() {
-        let vec = vec![("hello", "hello"), ("world", "world"), ("baz", "baz")];
+        let names = names(SMALL);
+        let params = params(&names, spans(SMALL));
 
-        let mut params = Params::new();
-        for (key, value) in vec.clone() {
-            params.push(key.as_bytes(), value.as_bytes());
-            assert_eq!(params.get(key), Some(value));
+        assert!(params.spans.large.is_none());
+        assert_values(&params, SMALL);
+    }
+
+    #[test]
+    fn truncate_drops_the_last_values() {
+        let names = names(3);
+        for count in [SMALL, SMALL + 1] {
+            let mut spans = spans(count);
+            spans.truncate(2);
+            spans.push(2, 3);
+            assert_values(&params(&names, spans), 3);
         }
-
-        match params.kind {
-            ParamsKind::Small(..) => {},
-            _ => panic!(),
-        }
-
-        assert!(params.iter().eq(vec.clone()));
     }
 
     #[test]
     fn ignore_array_default() {
-        let params = Params::new();
+        let params = Params::default();
         assert!(params.get("").is_none());
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn clone_and_compare() {
+        let two = names(2);
+        let one = names(1);
+        let a = params(&two, spans(2));
+        let b = params(&two, spans(2));
+        assert_eq!(a, b);
+        assert_eq!(a.clone(), a);
+        assert_eq!(a.cmp(&b), Ordering::Equal);
+        assert_eq!(params(&one, spans(1)).cmp(&a), Ordering::Less);
     }
 }

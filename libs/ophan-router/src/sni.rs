@@ -23,16 +23,24 @@ pub const MAX_LABELS: usize = 32;
 pub struct SniTableRouter {
     exact: AHashMap<Box<str>, u32>,
     wildcard: AHashMap<Box<str>, u32>,
+    // Lengths of the exact hosts, modulo 64: most hosts without an exact route are not hashed.
+    exact_lens: u64,
+    // Distinct lengths of the wildcard suffixes, longest first. Only the suffixes of a
+    // host with one of these lengths are hashed.
+    wildcard_lens: Vec<usize>,
 }
 
 impl SniTableRouter {
     /// Creates an empty router.
     #[inline]
     pub fn new() -> Self {
-        Self {
-            exact: AHashMap::with_capacity(2),
-            wildcard: AHashMap::with_capacity(1),
-        }
+        Self::default()
+    }
+
+    /// Returns `true` if no route has been registered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.wildcard.is_empty()
     }
 
     /// Registers an exact or wildcard route.
@@ -42,8 +50,13 @@ impl SniTableRouter {
     pub fn add_route(&mut self, host: &str, target_id: u32) {
         let host = host.to_ascii_lowercase();
         if let Some(suffix) = host.strip_prefix("*.") {
+            let len = suffix.len();
+            if let Err(pos) = self.wildcard_lens.binary_search_by(|other| len.cmp(other)) {
+                self.wildcard_lens.insert(pos, len);
+            }
             self.wildcard.insert(suffix.into(), target_id);
         } else {
+            self.exact_lens |= 1 << (host.len() % 64);
             self.exact.insert(host.into_boxed_str(), target_id);
         }
     }
@@ -69,16 +82,22 @@ impl SniTableRouter {
         }
 
         // Keys are stored lowercase, so a hit on the raw name is always correct.
-        if let Some(id) = self.exact.get(sni) {
+        let maybe_exact = self.exact_lens & (1 << (len % 64)) != 0;
+        if maybe_exact && let Some(id) = self.exact.get(sni) {
             return Some(*id);
+        }
+
+        if !maybe_exact && self.wildcard.is_empty() {
+            return None;
         }
 
         if !sni.bytes().any(|b| b.is_ascii_uppercase()) {
             return self.route_wildcard(sni);
         }
 
-        let mut buf = [0u8; MAX_SNI_LEN];
-        let lower = &mut buf[..len];
+        // SAFETY: Only the first `len` bytes of the uninitialized buffer are initialized below.
+        let mut buf = std::mem::MaybeUninit::<[u8; MAX_SNI_LEN]>::uninit();
+        let lower = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), len) };
         lower.copy_from_slice(sni.as_bytes());
         lower.make_ascii_lowercase();
 
@@ -93,26 +112,19 @@ impl SniTableRouter {
 
     #[inline]
     fn route_wildcard(&self, sni: &str) -> Option<u32> {
-        if self.wildcard.is_empty() {
-            return None;
-        }
-
         let bytes = sni.as_bytes();
-        let mut labels = 1;
 
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'.' {
-                labels += 1;
+        for &len in &self.wildcard_lens {
+            let Some(dot) = bytes.len().checked_sub(len + 1) else {
+                continue;
+            };
+            if bytes[dot] != b'.' {
+                continue;
+            }
 
-                if labels > MAX_LABELS {
-                    return None;
-                }
-
-                let suffix = unsafe { sni.get_unchecked(i + 1..) };
-
-                if let Some(id) = self.wildcard.get(suffix) {
-                    return Some(*id);
-                }
+            if let Some(id) = self.wildcard.get(&sni[dot + 1..]) {
+                let labels = 1 + bytes[..=dot].iter().filter(|&&b| b == b'.').count();
+                return (labels <= MAX_LABELS).then_some(*id);
             }
         }
 
@@ -134,6 +146,16 @@ mod tests {
         assert_eq!(router.route("example.com"), Some(10));
         assert_eq!(router.route("EXAMPLE.com"), Some(10));
         assert_eq!(router.route("v1.API.Example.com"), Some(20));
+    }
+
+    #[test]
+    fn uppercase_host_matches_without_wildcards() {
+        let mut router = SniTableRouter::new();
+
+        router.add_route("example.com", 10);
+
+        assert_eq!(router.route("EXAMPLE.com"), Some(10));
+        assert_eq!(router.route("OTHER.com"), None);
     }
 
     #[test]
@@ -245,6 +267,29 @@ mod tests {
         let host = "a.".repeat(MAX_LABELS + 1) + "com";
 
         assert_eq!(router.route(&host), None);
+    }
+
+    #[test]
+    fn longest_wildcard_wins_in_any_order() {
+        for hosts in [["*.com", "*.example.com"], ["*.example.com", "*.com"]] {
+            let mut router = SniTableRouter::new();
+            for host in hosts {
+                router.add_route(host, host.len() as u32);
+            }
+
+            assert_eq!(router.route("api.example.com"), Some(13));
+            assert_eq!(router.route("example.com"), Some(5));
+            assert_eq!(router.route("api.other.com"), Some(5));
+        }
+    }
+
+    #[test]
+    fn wildcard_beyond_the_label_limit_returns_none() {
+        let mut router = SniTableRouter::new();
+        router.add_route("*.com", 1);
+
+        assert_eq!(router.route(&("a.".repeat(MAX_LABELS - 1) + "com")), Some(1));
+        assert_eq!(router.route(&("a.".repeat(MAX_LABELS) + "com")), None);
     }
 
     #[test]

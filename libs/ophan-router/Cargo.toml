@@ -1,13 +1,13 @@
 [package]
 name = "ophan-router"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
 ophan-net = { workspace = true }
 ahash = { workspace = true }
 http = { workspace = true }
-smallvec = "1"
+smallvec = { version = "1", features = ["union"] }
 
 [dev-dependencies]
 rayon = { workspace = true }

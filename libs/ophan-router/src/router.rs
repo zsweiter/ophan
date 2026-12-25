@@ -2,7 +2,7 @@ use ophan_net::http::HttpMethodSet;
 
 use super::{
     error::{InsertError, MatchError},
-    params::Params,
+    params::{Params, Spans},
     pattern::normalize_pattern,
     sni::SniTableRouter,
     tree::Node,
@@ -73,10 +73,13 @@ impl<T> Router<T> {
         // A route without explicit methods accepts every method.
         let methods = if methods.is_empty() { HttpMethodSet::all() } else { methods };
 
-        let mut vhost_ids = Vec::with_capacity(hosts.len().max(1));
+        // The common case registers on the default virtual host only.
         if hosts.is_empty() {
-            vhost_ids.push(self.default_id);
+            let entry = RouteEntry { methods, value, implicit: false };
+            return self.insert_into(self.default_id, path, entry);
         }
+
+        let mut vhost_ids = Vec::with_capacity(hosts.len());
 
         for host in hosts {
             if host == crate::ANY_HOST {
@@ -140,13 +143,9 @@ impl<T> Router<T> {
     /// Adds `entry` to the slot of `pattern`, creating it when the pattern is new. Routes
     /// of the same pattern must not share a method.
     fn insert_entry(tree: &mut Node<RouteSlot<T>>, pattern: String, entry: RouteEntry<T>, path: &str) -> Result<(), InsertError> {
-        let Some(mut slot) = tree.remove(pattern.clone()) else {
-            return tree.insert(pattern, RouteSlot::new(entry));
-        };
-
-        let pushed = slot.push(entry).map_err(|_| InsertError::MethodConflict { path: path.to_string() });
-        tree.insert(pattern, slot)?;
-        pushed
+        tree.insert_or_update(pattern, RouteSlot::new(entry), |slot, new_slot| {
+            slot.push(new_slot.into_entry()).map_err(|_| InsertError::MethodConflict { path: path.to_string() })
+        })
     }
 
     /// Resolve a request through multi-stage routing:
@@ -164,20 +163,25 @@ impl<T> Router<T> {
         let bucket = &self.routes_bucket[vhost_id as usize];
         let path = normalize_trailing_slash(path);
 
-        let mut result = Err(MatchError::NotFound);
-        for tree in [&bucket.tree, &bucket.catch_all] {
-            let Ok((slot, params)) = tree.at(path.as_bytes()) else {
-                continue;
-            };
-            let slot = unsafe { &*slot.get() };
-
-            match slot.find(method) {
-                Some(entry) => return Ok(Match { value: &entry.value, params }),
-                None => result = Err(MatchError::MethodNotAllowed),
+        let mut spans = Spans::new();
+        let mut error = MatchError::NotFound;
+        for tree in bucket.trees() {
+            if let Some((slot, names)) = tree.at(path, &mut spans) {
+                // SAFETY: mutable access to a slot requires `&mut self`.
+                match unsafe { &*slot.get() }.find(method) {
+                    Some(entry) => {
+                        // SAFETY: the tree splits the path at the text of the route around each
+                        // parameter, which is valid UTF-8.
+                        let params = unsafe { Params::new(path, names, spans) };
+                        return Ok(Match { value: &entry.value, params });
+                    },
+                    None => error = MatchError::MethodNotAllowed,
+                }
             }
+            spans.truncate(0);
         }
 
-        result
+        Err(error)
     }
 
     /// Methods accepted at `path`, as an `Allow` header value, when the path is routed.
@@ -189,11 +193,12 @@ impl<T> Router<T> {
 
         let mut found = false;
         let mut methods: Vec<String> = Vec::new();
-        for tree in [&bucket.tree, &bucket.catch_all] {
-            let Ok((slot, _)) = tree.at(path.as_bytes()) else {
+        for tree in bucket.trees() {
+            let Some((slot, _)) = tree.at(path, &mut Spans::new()) else {
                 continue;
             };
             found = true;
+            // SAFETY: mutable access to a slot requires `&mut self`.
             for method in unsafe { &*slot.get() }.allow().split(", ") {
                 if !methods.iter().any(|m| m == method) {
                     methods.push(method.to_string());
@@ -216,20 +221,25 @@ impl<T> Router<T> {
         let bucket = &self.routes_bucket[vhost_id as usize];
         let path = normalize_trailing_slash(path);
 
-        let mut result = Err(MatchError::NotFound);
-        for tree in [&bucket.tree, &bucket.catch_all] {
-            let Ok((slot, params)) = tree.at(path.as_bytes()) else {
-                continue;
-            };
-            let slot = unsafe { &mut *slot.get() };
-
-            match slot.find_mut(method) {
-                Some(entry) => return Ok(Match { value: &mut entry.value, params }),
-                None => result = Err(MatchError::MethodNotAllowed),
+        let mut spans = Spans::new();
+        let mut error = MatchError::NotFound;
+        for tree in bucket.trees() {
+            if let Some((slot, names)) = tree.at(path, &mut spans) {
+                // SAFETY: `&mut self` makes this the only access to the slot.
+                match unsafe { &mut *slot.get() }.find_mut(method) {
+                    Some(entry) => {
+                        // SAFETY: the tree splits the path at the text of the route around each
+                        // parameter, which is valid UTF-8.
+                        let params = unsafe { Params::new(path, names, spans) };
+                        return Ok(Match { value: &mut entry.value, params });
+                    },
+                    None => error = MatchError::MethodNotAllowed,
+                }
             }
+            spans.truncate(0);
         }
 
-        result
+        Err(error)
     }
 
     /// Remove a route from the default virtual host's tree.
@@ -257,14 +267,21 @@ impl<T> Router<T> {
     }
 
     fn resolve_vhost(&self, host: Option<&str>) -> u32 {
-        match host {
-            Some(h) => self.hosts_table.route(ophan_net::http::utils::strip_port(h)).unwrap_or(self.default_id),
-            None => self.default_id,
+        let Some(host) = host else {
+            return self.default_id;
+        };
+        if self.hosts_table.is_empty() {
+            return self.default_id;
         }
+        self.hosts_table.route(ophan_net::http::utils::strip_port(host)).unwrap_or(self.default_id)
     }
 }
 
+#[inline]
 fn normalize_trailing_slash(path: &str) -> &str {
+    if path.len() <= 1 || path.as_bytes()[path.len() - 1] != b'/' {
+        return path;
+    }
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() { "/" } else { trimmed }
 }

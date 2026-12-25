@@ -68,7 +68,7 @@ impl InsertError {
 
         // The route is conflicting with the current node.
         if prefix.unescaped() == current.prefix.unescaped() {
-            denormalize_params(&mut route, &current.remapping);
+            denormalize_params(&mut route, current.remapping());
             return Self::Conflict { with: String::from_utf8(route.into_unescaped()).unwrap() };
         }
 
@@ -92,7 +92,7 @@ impl InsertError {
         while let Some(node) = last.children.first() {
             last = node;
         }
-        denormalize_params(&mut route, &last.remapping);
+        denormalize_params(&mut route, last.remapping());
 
         // Return the conflicting route.
         Self::Conflict { with: String::from_utf8(route.into_unescaped()).unwrap() }

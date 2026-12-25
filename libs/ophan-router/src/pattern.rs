@@ -9,7 +9,8 @@
 /// | `/exact/path`     | `/exact/path`     | static                  |
 /// | `/*`              | `/{*_}`           | root catch-all          |
 pub fn normalize_pattern(pattern: &str) -> String {
-    if has_matchit_wildcard(pattern) {
+    let is_static = !pattern.bytes().any(|b| matches!(b, b'{' | b'}' | b':' | b'*'));
+    if is_static || has_matchit_wildcard(pattern) {
         return pattern.to_string();
     }
 
